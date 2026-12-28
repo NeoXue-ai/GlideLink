@@ -90,6 +90,19 @@ type Engine struct {
 	// active outgoing interactive pairing session (initiated from UI)
 	pairOutMu sync.Mutex
 	pairOut   *transport.PairClient
+
+	// non-blocking coalescing outbound input pipeline so OS hooks NEVER block on TCP/TLS I/O
+	inputMu     sync.Mutex
+	pendingDX   float64
+	pendingDY   float64
+	hasPendingM bool
+	inputWake   chan struct{}
+	inputEvents chan outboundInput
+}
+
+type outboundInput struct {
+	msgType uint8
+	payload []byte
 }
 
 // New constructs a new GlideLink Engine.
@@ -113,6 +126,8 @@ func New(cfg Config) (*Engine, error) {
 		driver:      cfg.Driver,
 		subscribers: make(map[chan StateSnapshot]struct{}),
 		offers:      make(map[string]protocol.TransferOfferPayload),
+		inputWake:   make(chan struct{}, 1),
+		inputEvents: make(chan outboundInput, 256),
 	}
 
 	e.topo = topology.New(func(snap topology.StateSnapshot) {
@@ -193,8 +208,27 @@ func (e *Engine) Start(ctx context.Context, uiURL string) error {
 	}
 
 	e.syncDriverLinkedEdges()
+	e.pruneClipboardCache()
+	log.Printf("[main] engine ready (device=%q id=%s ctrl=%d data=%d accessibility=%v)",
+		e.store.DeviceName(), e.store.DeviceID()[:8], e.transport.ControlPort(), e.transport.DataPort(),
+		e.driver.CheckPermissions().AccessibilityGranted)
+	go e.inputSenderLoop(e.ctx)
 	go e.reconnectLoop(e.ctx)
 	return nil
+}
+
+func (e *Engine) pruneClipboardCache() {
+	cacheDir := filepath.Join(e.store.Dir(), "clipboard-cache")
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-24 * time.Hour)
+	for _, ent := range entries {
+		if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(cacheDir, ent.Name()))
+		}
+	}
 }
 
 // Stop shuts down the engine and OS driver cleanly.
@@ -642,6 +676,7 @@ func (e *Engine) reconnectLoop(ctx context.Context) {
 }
 
 func (e *Engine) onPeerConnected(ps *transport.PeerSession) {
+	log.Printf("[net] peer connected: %s (%s, %s, ip=%s)", ps.Name, ps.OS, ps.DeviceID[:8], ps.RemoteIP)
 	e.syncDriverLinkedEdges()
 	e.driver.UpdateTrayStatus(len(e.transport.ConnectedSessions()), e.tracker.Recent())
 	// Sync our edge link if already assigned for this peer
@@ -656,11 +691,13 @@ func (e *Engine) onPeerConnected(ps *transport.PeerSession) {
 }
 
 func (e *Engine) onPeerDisconnected(deviceID string) {
+	log.Printf("[net] peer disconnected: %s", deviceID)
 	if e.topo.OnPeerDisconnected(deviceID) {
 		e.driver.SetRemoteCapture(false)
 	}
 	if e.topo.Snapshot().Mode == topology.ModeLocal {
 		e.driver.SetControlledByRemote(false)
+		e.releaseAllModifiersLocal()
 	}
 	e.syncDriverLinkedEdges()
 	e.driver.UpdateTrayStatus(len(e.transport.ConnectedSessions()), e.tracker.Recent())
@@ -708,11 +745,117 @@ func (e *Engine) handleLocalEdgeHit(edge identity.Edge, normPos float32) {
 	if !e.topo.EnterRemote(peerID, edge) {
 		return
 	}
+	log.Printf("[edge] local cursor crossed %s edge (pos=%.2f) -> controlling %s", edge, normPos, ps.Name)
+	e.clearPendingInput()
 	e.driver.SetRemoteCapture(true)
 	_ = ps.SendJSON(protocol.MsgEnterScreen, protocol.ScreenTransitionPayload{
 		Edge:    string(edge.Opposite()),
 		NormPos: normPos,
 	})
+}
+
+func (e *Engine) clearPendingInput() {
+	e.inputMu.Lock()
+	e.pendingDX = 0
+	e.pendingDY = 0
+	e.hasPendingM = false
+	e.inputMu.Unlock()
+	for {
+		select {
+		case <-e.inputEvents:
+		default:
+			return
+		}
+	}
+}
+
+func (e *Engine) inputSenderLoop(ctx context.Context) {
+	flushMove := func() {
+		snap := e.topo.Snapshot()
+		if snap.Mode != topology.ModeControllingRemote {
+			e.inputMu.Lock()
+			e.pendingDX = 0
+			e.pendingDY = 0
+			e.hasPendingM = false
+			e.inputMu.Unlock()
+			return
+		}
+		ps, ok := e.transport.Session(snap.ActivePeer)
+		if !ok {
+			return
+		}
+
+		e.inputMu.Lock()
+		if !e.hasPendingM {
+			e.inputMu.Unlock()
+			return
+		}
+		dx := int32(e.pendingDX)
+		dy := int32(e.pendingDY)
+		// Preserve fractional sub-pixel remainder for buttery smooth HiDPI scaling
+		e.pendingDX -= float64(dx)
+		e.pendingDY -= float64(dy)
+		e.hasPendingM = false
+		e.inputMu.Unlock()
+
+		if dx == 0 && dy == 0 {
+			return
+		}
+		// Clamp coalesced delta to int16 safely
+		for dx != 0 || dy != 0 {
+			sx := dx
+			if sx > 32000 {
+				sx = 32000
+			} else if sx < -32000 {
+				sx = -32000
+			}
+			sy := dy
+			if sy > 32000 {
+				sy = 32000
+			} else if sy < -32000 {
+				sy = -32000
+			}
+			dx -= sx
+			dy -= sy
+			_ = ps.SendFrame(protocol.MsgMouseMoveRel, protocol.EncodeMouseRel(int16(sx), int16(sy)))
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.inputWake:
+			flushMove()
+		case ev := <-e.inputEvents:
+			flushMove()
+			snap := e.topo.Snapshot()
+			if snap.Mode != topology.ModeControllingRemote {
+				continue
+			}
+			if ps, ok := e.transport.Session(snap.ActivePeer); ok {
+				_ = ps.SendFrame(ev.msgType, ev.payload)
+			}
+		}
+	}
+}
+
+func (e *Engine) enqueueInput(msgType uint8, payload []byte) {
+	select {
+	case e.inputEvents <- outboundInput{msgType: msgType, payload: payload}:
+	default:
+	}
+}
+
+func (e *Engine) releaseAllModifiersLocal() {
+	for _, k := range []uint16{
+		protocol.HIDLShift, protocol.HIDRShift,
+		protocol.HIDLCtrl, protocol.HIDRCtrl,
+		protocol.HIDLAlt, protocol.HIDRAlt,
+		protocol.HIDLMeta, protocol.HIDRMeta,
+	} {
+		e.driver.InjectKey(k, false, 0)
+	}
 }
 
 func (e *Engine) handleLocalEdgeDrop(edge identity.Edge, normPos float32, paths []string) {
@@ -727,6 +870,7 @@ func (e *Engine) handleLocalEdgeDrop(edge identity.Edge, normPos float32, paths 
 	if peerID == "" {
 		return
 	}
+	log.Printf("[edge-drop] %d items dropped on %s edge -> sending to %s", len(paths), edge, peerID[:8])
 	if err := e.SendFilesToPeer(peerID, paths, "drag", edge.Opposite(), normPos); err != nil {
 		log.Printf("[edge-drop] send failed: %v", err)
 		return
@@ -736,33 +880,47 @@ func (e *Engine) handleLocalEdgeDrop(edge identity.Edge, normPos float32, paths 
 }
 
 func (e *Engine) handleCapturedMouseRel(dx, dy int16) {
-	snap := e.topo.Snapshot()
-	if snap.Mode != topology.ModeControllingRemote {
+	if dx == 0 && dy == 0 {
 		return
 	}
-	if ps, ok := e.transport.Session(snap.ActivePeer); ok {
-		_ = ps.SendFrame(protocol.MsgMouseMoveRel, protocol.EncodeMouseRel(dx, dy))
+	scaleX, scaleY := 1.0, 1.0
+	snap := e.topo.Snapshot()
+	if snap.Mode == topology.ModeControllingRemote {
+		if ps, ok := e.transport.Session(snap.ActivePeer); ok && ps.ScreenW > 0 && ps.ScreenH > 0 {
+			lw, lh := e.driver.ScreenSize()
+			if lw > 0 && lh > 0 {
+				scaleX = float64(ps.ScreenW) / float64(lw)
+				scaleY = float64(ps.ScreenH) / float64(lh)
+				if scaleX < 0.45 {
+					scaleX = 0.45
+				} else if scaleX > 2.5 {
+					scaleX = 2.5
+				}
+				if scaleY < 0.45 {
+					scaleY = 0.45
+				} else if scaleY > 2.5 {
+					scaleY = 2.5
+				}
+			}
+		}
+	}
+	e.inputMu.Lock()
+	e.pendingDX += float64(dx) * scaleX
+	e.pendingDY += float64(dy) * scaleY
+	e.hasPendingM = true
+	e.inputMu.Unlock()
+	select {
+	case e.inputWake <- struct{}{}:
+	default:
 	}
 }
 
 func (e *Engine) handleCapturedMouseButton(button uint8, down bool) {
-	snap := e.topo.Snapshot()
-	if snap.Mode != topology.ModeControllingRemote {
-		return
-	}
-	if ps, ok := e.transport.Session(snap.ActivePeer); ok {
-		_ = ps.SendFrame(protocol.MsgMouseButton, protocol.EncodeMouseButton(button, down))
-	}
+	e.enqueueInput(protocol.MsgMouseButton, protocol.EncodeMouseButton(button, down))
 }
 
 func (e *Engine) handleCapturedMouseWheel(dx, dy int16) {
-	snap := e.topo.Snapshot()
-	if snap.Mode != topology.ModeControllingRemote {
-		return
-	}
-	if ps, ok := e.transport.Session(snap.ActivePeer); ok {
-		_ = ps.SendFrame(protocol.MsgMouseWheel, protocol.EncodeMouseWheel(dx, dy))
-	}
+	e.enqueueInput(protocol.MsgMouseWheel, protocol.EncodeMouseWheel(dx, dy))
 }
 
 func (e *Engine) handleCapturedKey(hid uint16, down bool, mods uint16) {
@@ -777,13 +935,16 @@ func (e *Engine) handleCapturedKey(hid uint16, down bool, mods uint16) {
 	smart := e.store.Settings().SmartCmdCtrl
 	mappedKey := protocol.MapCrossOSKey(hid, e.store.OS(), ps.OS, smart)
 	mappedMods := protocol.MapCrossOSMods(mods, e.store.OS(), ps.OS, smart)
-	_ = ps.SendFrame(protocol.MsgKeyEvent, protocol.EncodeKeyEvent(mappedKey, down, mappedMods))
+	e.enqueueInput(protocol.MsgKeyEvent, protocol.EncodeKeyEvent(mappedKey, down, mappedMods))
 }
 
 func (e *Engine) handleEmergencyEscape() {
+	log.Printf("[edge] emergency escape triggered -> returning to local")
 	prevMode, prevPeer, _ := e.topo.ReleaseToLocal()
+	e.clearPendingInput()
 	e.driver.SetRemoteCapture(false)
 	e.driver.SetControlledByRemote(false)
+	e.releaseAllModifiersLocal()
 	if prevMode == topology.ModeControllingRemote && prevPeer != "" {
 		if ps, ok := e.transport.Session(prevPeer); ok {
 			_ = ps.SendJSON(protocol.MsgLeaveScreen, protocol.ScreenTransitionPayload{})
@@ -796,8 +957,10 @@ func (e *Engine) handleLocalPhysicalActivity() {
 	if snap.Mode != topology.ModeControlledByRemote {
 		return
 	}
+	log.Printf("[edge] physical activity detected locally -> reclaiming control from %s", snap.ActivePeer)
 	_, prevPeer, _ := e.topo.ReleaseToLocal()
 	e.driver.SetControlledByRemote(false)
+	e.releaseAllModifiersLocal()
 	if prevPeer != "" {
 		if ps, ok := e.transport.Session(prevPeer); ok {
 			_ = ps.SendFrame(protocol.MsgReclaimControl, nil)
@@ -850,11 +1013,18 @@ func (e *Engine) handleLocalClipboardChanged(content clipboard.Content) {
 		if err := os.WriteFile(tmpImg, content.PNG, 0o600); err != nil {
 			return
 		}
+		var wg sync.WaitGroup
 		for _, ps := range sessions {
+			wg.Add(1)
 			go func(peerID string) {
+				defer wg.Done()
 				_ = e.sendClipboardStream(peerID, []string{tmpImg}, string(clipboard.KindImage), hash)
 			}(ps.DeviceID)
 		}
+		go func() {
+			wg.Wait()
+			_ = os.Remove(tmpImg)
+		}()
 
 	case clipboard.KindFiles:
 		if len(content.Files) == 0 {
@@ -926,6 +1096,7 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 			return
 		}
 		entryEdge := identity.Edge(msg.Edge)
+		log.Printf("[edge] remote %s entered our %s edge (pos=%.2f)", ps.Name, entryEdge, msg.NormPos)
 		e.topo.AcceptRemoteControl(ps.DeviceID, entryEdge)
 		e.driver.SetControlledByRemote(true)
 		nx, ny := edgeEntryNormalized(entryEdge, msg.NormPos)
@@ -935,15 +1106,20 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 		var msg protocol.ScreenTransitionPayload
 		_ = protocol.DecodeJSON(frame.Payload, &msg)
 		prevMode, prevPeer, prevEdge := e.topo.ReleaseToLocal()
+		e.clearPendingInput()
 		e.driver.SetRemoteCapture(false)
 		e.driver.SetControlledByRemote(false)
+		e.releaseAllModifiersLocal()
 		if prevMode == topology.ModeControllingRemote && prevPeer == ps.DeviceID {
+			log.Printf("[edge] cursor returned from %s onto our %s edge (pos=%.2f)", ps.Name, prevEdge, msg.NormPos)
 			nx, ny := edgeEntryNormalized(prevEdge, msg.NormPos)
 			e.driver.WarpCursorNormalized(nx, ny)
 		}
 
 	case protocol.MsgReclaimControl:
+		log.Printf("[edge] %s reclaimed local control", ps.Name)
 		prevMode, prevPeer, _ := e.topo.ReleaseToLocal()
+		e.clearPendingInput()
 		if prevMode == topology.ModeControllingRemote && prevPeer == ps.DeviceID {
 			e.driver.SetRemoteCapture(false)
 		}
@@ -959,8 +1135,10 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 		hitEdge, normPos := e.driver.InjectMouseMoveRel(dx, dy)
 		if hitEdge != "" && e.store.Settings().EdgeLinks[hitEdge] == ps.DeviceID {
 			// Cursor glided back across the return edge -> hand control back to sender!
+			log.Printf("[edge] injected cursor hit return %s edge -> handing back to %s", hitEdge, ps.Name)
 			e.topo.ReleaseToLocal()
 			e.driver.SetControlledByRemote(false)
+			e.releaseAllModifiersLocal()
 			_ = ps.SendJSON(protocol.MsgLeaveScreen, protocol.ScreenTransitionPayload{
 				Edge:    string(hitEdge),
 				NormPos: normPos,

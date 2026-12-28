@@ -76,6 +76,7 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	mux.HandleFunc("/api/reveal", s.auth(s.handleReveal))
 	mux.HandleFunc("/api/transfer/cancel", s.auth(s.handleTransferCancel))
 	mux.HandleFunc("/api/upload", s.auth(s.handleUploadSend))
+	mux.HandleFunc("/api/logs", s.auth(s.handleLogs))
 	mux.HandleFunc("/api/quit", s.auth(s.handleQuit))
 
 	s.httpSv = &http.Server{Handler: mux}
@@ -382,6 +383,20 @@ func (s *Server) handleUploadSend(w http.ResponseWriter, r *http.Request) {
 		_ = os.RemoveAll(tmpDir)
 	}()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	logPath := filepath.Join(s.engine.Store().Dir(), "glidelink.log")
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]string{"logs": ""})
+		return
+	}
+	lines := strings.Split(string(raw), "\n")
+	if len(lines) > 120 {
+		lines = lines[len(lines)-120:]
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"logs": strings.Join(lines, "\n")})
 }
 
 func (s *Server) handleQuit(w http.ResponseWriter, r *http.Request) {

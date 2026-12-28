@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/NeoXue-ai/GlideLink/internal/clipboard"
@@ -30,10 +31,19 @@ type Driver struct {
 	linkedMu    sync.RWMutex
 	linkedEdges map[identity.Edge]bool
 
-	capturing  atomic.Bool
-	controlled atomic.Bool
-	leftDown   atomic.Bool
-	ignoreClip atomic.Int32
+	capturing      atomic.Bool
+	controlled     atomic.Bool
+	leftDown       atomic.Bool
+	edgeHitPending atomic.Bool
+	ignoreClip     atomic.Int32
+
+	captureIgnoreUntilNano atomic.Int64
+	edgeCooldownUntilNano  atomic.Int64
+	lastInjectNano         atomic.Int64
+	ignoreClipUntilNano    atomic.Int64
+
+	clipWriteMu    sync.Mutex
+	pendingClip    *clipboard.Content
 
 	anchorX int32
 	anchorY int32
@@ -135,16 +145,27 @@ func (d *Driver) isEdgeLinked(e identity.Edge) bool {
 }
 
 func (d *Driver) SetRemoteCapture(active bool) {
+	d.edgeHitPending.Store(false)
+	now := time.Now().UnixNano()
 	if active {
+		d.captureIgnoreUntilNano.Store(now + int64(180*time.Millisecond))
 		w, h := d.ScreenSize()
 		d.anchorX = int32(w / 2)
 		d.anchorY = int32(h / 2)
 		procSetCursorPos.Call(uintptr(d.anchorX), uintptr(d.anchorY))
+	} else {
+		d.edgeCooldownUntilNano.Store(now + int64(320*time.Millisecond))
 	}
 	d.capturing.Store(active)
 }
 
 func (d *Driver) SetControlledByRemote(active bool) {
+	now := time.Now().UnixNano()
+	if active {
+		d.lastInjectNano.Store(now)
+	} else {
+		d.edgeCooldownUntilNano.Store(now + int64(300*time.Millisecond))
+	}
 	d.controlled.Store(active)
 }
 
@@ -152,6 +173,7 @@ func (d *Driver) WarpCursorNormalized(normX, normY float32) {
 	w, h := d.ScreenSize()
 	x := int32(clamp01(normX) * float32(w-1))
 	y := int32(clamp01(normY) * float32(h-1))
+	d.lastInjectNano.Store(time.Now().UnixNano())
 	procSetCursorPos.Call(uintptr(x), uintptr(y))
 }
 
@@ -195,6 +217,7 @@ func (d *Driver) InjectMouseMoveRel(dx, dy int16) (identity.Edge, float32) {
 		ny = int32(h - 1)
 	}
 
+	d.lastInjectNano.Store(time.Now().UnixNano())
 	absX := int32((int64(nx) * 65535) / int64(max1(w-1)))
 	absY := int32((int64(ny) * 65535) / int64(max1(h-1)))
 	inp := mouseInputUnion{
@@ -211,6 +234,7 @@ func (d *Driver) InjectMouseMoveRel(dx, dy int16) (identity.Edge, float32) {
 }
 
 func (d *Driver) InjectMouseButton(button uint8, down bool) {
+	d.lastInjectNano.Store(time.Now().UnixNano())
 	var flags uint32
 	var mdata uint32
 	switch button {
@@ -261,11 +285,12 @@ func (d *Driver) InjectMouseButton(button uint8, down bool) {
 }
 
 func (d *Driver) InjectMouseWheel(dx, dy int16) {
+	d.lastInjectNano.Store(time.Now().UnixNano())
 	if dy != 0 {
 		inp := mouseInputUnion{
 			Type: inputMouse,
 			Mi: mouseInput{
-				MouseData:   uint32(int32(dy) * 8),
+				MouseData:   uint32(int32(dy) * 15),
 				DwFlags:     mouseEventfWheel,
 				DwExtraInfo: glMagicTag,
 			},
@@ -276,7 +301,7 @@ func (d *Driver) InjectMouseWheel(dx, dy int16) {
 		inp := mouseInputUnion{
 			Type: inputMouse,
 			Mi: mouseInput{
-				MouseData:   uint32(int32(-dx) * 8),
+				MouseData:   uint32(int32(-dx) * 15),
 				DwFlags:     mouseEventfHWheel,
 				DwExtraInfo: glMagicTag,
 			},
@@ -286,6 +311,7 @@ func (d *Driver) InjectMouseWheel(dx, dy int16) {
 }
 
 func (d *Driver) InjectKey(hid uint16, down bool, mods uint16) {
+	d.lastInjectNano.Store(time.Now().UnixNano())
 	vk, ok := protocol.HIDToWinVK(hid)
 	if !ok {
 		return
@@ -311,10 +337,18 @@ func (d *Driver) InjectKey(hid uint16, down bool, mods uint16) {
 }
 
 func (d *Driver) SetClipboard(content clipboard.Content) error {
-	d.ignoreClip.Store(1)
-	err := writeNativeClipboard(d.trayHwnd, content)
+	cp := content
+	d.clipWriteMu.Lock()
+	d.pendingClip = &cp
+	d.clipWriteMu.Unlock()
+	if d.trayHwnd != 0 {
+		procPostMessageW.Call(d.trayHwnd, wmAppSetClipboard, 0, 0)
+		return nil
+	}
+	d.ignoreClip.Add(1)
+	err := writeNativeClipboard(0, content)
 	if err != nil {
-		d.ignoreClip.Store(0)
+		d.ignoreClip.Add(-1)
 	}
 	return err
 }
@@ -367,10 +401,11 @@ func (d *Driver) CheckPermissions() platform.PermissionStatus {
 }
 
 func (d *Driver) RequestPermissions() {
-	// One-click elevated Windows Firewall rule helper for LAN discovery + dual TLS ports
-	args := `/c netsh advfirewall firewall delete rule name="GlideLink-LAN" >nul 2>&1 & ` +
-		`netsh advfirewall firewall add rule name="GlideLink-LAN" dir=in action=allow protocol=UDP localport=41890 profile=private,domain & ` +
-		`netsh advfirewall firewall add rule name="GlideLink-LAN" dir=in action=allow protocol=TCP localport=41891-41892 profile=private,domain`
+	// One-click elevated Windows Firewall rule helper for LAN discovery + dual TLS ports (all profiles)
+	args := `/c netsh advfirewall firewall delete rule name="GlideLink-LAN-UDP" >nul 2>&1 & ` +
+		`netsh advfirewall firewall delete rule name="GlideLink-LAN-TCP" >nul 2>&1 & ` +
+		`netsh advfirewall firewall add rule name="GlideLink-LAN-UDP" dir=in action=allow protocol=UDP localport=41890 profile=private,domain,public & ` +
+		`netsh advfirewall firewall add rule name="GlideLink-LAN-TCP" dir=in action=allow protocol=TCP localport=41891-41892 profile=private,domain,public`
 	procShellExecuteW.Call(
 		0,
 		uintptr(unsafe.Pointer(utf16Ptr("runas"))),
@@ -450,7 +485,7 @@ func (d *Driver) installHooks(hInst uintptr) {
 }
 
 func (d *Driver) addTrayIcon(tip string) {
-	hIcon, _, _ := procLoadIconW.Call(0, idiApplication)
+	hIcon := createGlideLinkTrayIcon()
 	var nid notifyIconDataW
 	nid.CbSize = uint32(unsafe.Sizeof(nid))
 	nid.Hwnd = d.trayHwnd
@@ -505,11 +540,29 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmClipboardUpdate:
-		if d.ignoreClip.Swap(0) != 0 {
+		if time.Now().UnixNano() < d.ignoreClipUntilNano.Load() {
+			return 0
+		}
+		if cur := d.ignoreClip.Load(); cur > 0 {
+			d.ignoreClip.Add(-1)
 			return 0
 		}
 		if c, ok := readNativeClipboard(hwnd); ok && d.cb.OnClipboardChanged != nil {
 			go d.cb.OnClipboardChanged(c)
+		}
+		return 0
+
+	case wmAppSetClipboard:
+		d.clipWriteMu.Lock()
+		cp := d.pendingClip
+		d.pendingClip = nil
+		d.clipWriteMu.Unlock()
+		if cp != nil {
+			d.ignoreClip.Add(1)
+			d.ignoreClipUntilNano.Store(time.Now().UnixNano() + int64(380*time.Millisecond))
+			if err := writeNativeClipboard(hwnd, *cp); err != nil {
+				d.ignoreClip.Add(-1)
+			}
 		}
 		return 0
 
@@ -651,9 +704,13 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 		}
 	}
 
-	// Physical reclaim if controlled by a remote device
+	now := time.Now().UnixNano()
+
+	// Physical reclaim if controlled by a remote device (with 220ms grace window after remote injects!)
 	if d.controlled.Load() {
-		if wParam == wmMouseMove || wParam == wmLButtonDown || wParam == wmRButtonDown {
+		recentlyInjected := (now - d.lastInjectNano.Load()) < int64(220*time.Millisecond)
+		if !recentlyInjected && (wParam == wmMouseMove || wParam == wmLButtonDown || wParam == wmRButtonDown) {
+			d.controlled.Store(false)
 			if d.cb.OnPhysicalActivity != nil {
 				go d.cb.OnPhysicalActivity()
 			}
@@ -662,14 +719,17 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 		return r
 	}
 
-	// Remote capture mode: forward relative deltas, buttons, wheel and swallow locally
+	// Remote capture mode: returning 1 keeps Windows cursor anchored at (anchorX, anchorY)
+	// WITHOUT calling SetCursorPos recursively, and OnCapturedMouseRel is non-blocking!
 	if d.capturing.Load() {
 		switch wParam {
 		case wmMouseMove:
+			if now < d.captureIgnoreUntilNano.Load() {
+				return 1
+			}
 			dx := int16(ms.Pt.X - d.anchorX)
 			dy := int16(ms.Pt.Y - d.anchorY)
 			if dx != 0 || dy != 0 {
-				procSetCursorPos.Call(uintptr(d.anchorX), uintptr(d.anchorY))
 				if d.cb.OnCapturedMouseRel != nil {
 					d.cb.OnCapturedMouseRel(dx, dy)
 				}
@@ -734,7 +794,7 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 		w, h := d.ScreenSize()
 		if d.leftDown.Load() {
 			var near int32
-			margin := int32(32)
+			margin := int32(14)
 			if d.isEdgeLinked(identity.EdgeLeft) && ms.Pt.X <= margin {
 				near = 1
 			} else if d.isEdgeLinked(identity.EdgeRight) && ms.Pt.X >= int32(w)-margin {
@@ -748,6 +808,10 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 				procPostMessageW.Call(d.trayHwnd, wmAppUpdatePortal, 0, 0)
 			}
 		} else {
+			if now < d.edgeCooldownUntilNano.Load() || d.edgeHitPending.Load() {
+				r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+				return r
+			}
 			var hit identity.Edge
 			var normPos float32 = 0.5
 			if d.isEdgeLinked(identity.EdgeLeft) && ms.Pt.X <= 0 {
@@ -764,6 +828,8 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 				normPos = clamp01(float32(ms.Pt.X) / float32(w))
 			}
 			if hit != "" && d.cb.OnEdgeHit != nil {
+				d.edgeHitPending.Store(true)
+				d.edgeCooldownUntilNano.Store(now + int64(300*time.Millisecond))
 				go d.cb.OnEdgeHit(hit, normPos)
 			}
 		}
@@ -787,8 +853,11 @@ func lowLevelKeyboardProc(nCode int32, wParam, lParam uintptr) uintptr {
 
 	down := wParam == wmKeyDown || wParam == wmSysKeyDown
 	if d.controlled.Load() && down {
-		if d.cb.OnPhysicalActivity != nil {
-			go d.cb.OnPhysicalActivity()
+		if (time.Now().UnixNano() - d.lastInjectNano.Load()) >= int64(220*time.Millisecond) {
+			d.controlled.Store(false)
+			if d.cb.OnPhysicalActivity != nil {
+				go d.cb.OnPhysicalActivity()
+			}
 		}
 		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
 		return r

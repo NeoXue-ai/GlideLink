@@ -194,6 +194,14 @@
   .empty { text-align: center; color: var(--muted); padding: 14px 8px; font-size: 12px; }
   .footer-tip { text-align: center; font-size: 11px; color: var(--muted); margin-top: 8px; }
   .err-msg { color: #fca5a5; font-size: 12px; margin-top: 6px; min-height: 16px; }
+  .toast {
+    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+    background: rgba(30,41,59,0.95); border: 1px solid rgba(59,130,246,0.5);
+    color: #fff; padding: 7px 14px; border-radius: 20px; font-size: 12px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45); opacity: 0; pointer-events: none;
+    transition: opacity 0.2s ease; z-index: 120; white-space: nowrap;
+  }
+  .toast.show { opacity: 1; }
 </style>
 </head>
 <body>
@@ -315,11 +323,21 @@
   </div>
 
   <input type="file" id="hiddenFilePicker" multiple style="display:none" />
+  <div class="toast" id="toast"></div>
 
 <script>
 const TOKEN = new URLSearchParams(location.search).get('token') || '';
 let STATE = null;
 let uploadPeerId = '';
+let toastTimer = null;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -487,12 +505,21 @@ async function requestPerm() { await api('/api/permissions/request', {}); }
 async function saveBool(key, val) { await api('/api/settings', { [key]: val }); }
 async function saveReceiveDir() {
   const v = document.getElementById('optReceiveDir').value.trim();
-  if (v) await api('/api/settings', { receiveDir: v });
+  if (v) {
+    await api('/api/settings', { receiveDir: v });
+    showToast('已保存接收目录');
+  }
 }
 async function setEdge(edge, peerId) {
+  const edgeLabel = { left: '左侧', right: '右侧', top: '上方', bottom: '下方' }[edge] || edge;
   const cur = STATE?.settings?.edgeLinks?.[edge];
-  if (cur === peerId) await api('/api/layout', { peerId, unlink: true });
-  else await api('/api/layout', { edge, peerId });
+  if (cur === peerId) {
+    await api('/api/layout', { peerId, unlink: true });
+    showToast('已取消边缘绑定');
+  } else {
+    await api('/api/layout', { edge, peerId });
+    showToast('已设在' + edgeLabel + '，鼠标向该方向滑即可切屏');
+  }
 }
 async function cycleEdge(edge) {
   if (!STATE) return;

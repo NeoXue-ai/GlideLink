@@ -11,13 +11,28 @@ static int gLinkedEdges = 0;
 static volatile bool gCapturing = false;
 static volatile bool gControlled = false;
 static volatile bool gLeftMouseDown = false;
+static volatile bool gEdgeHitInFlight = false;
+static volatile bool gIsDraggingFiles = false;
 static CGEventFlags gLastFlags = 0;
+
+// Timing guards (seconds via CFAbsoluteTimeGetCurrent) to prevent warp spikes,
+// bounce-back loops, and false physical-reclaim when macOS strips userData.
+static volatile double gCaptureIgnoreUntil = 0.0;
+static volatile double gEdgeCooldownUntil = 0.0;
+static volatile double gLastInjectTime = 0.0;
+static volatile double gLastInjectX = -9999.0;
+static volatile double gLastInjectY = -9999.0;
+static NSInteger gLastDragPBCount = -1;
 
 static CFMachPortRef gEventTap = NULL;
 static CFRunLoopSourceRef gTapSource = NULL;
 static NSString *gUIURL = nil;
 static NSInteger gLastClipChangeCount = -1;
 static NSInteger gIgnoreClipChangeCount = -1;
+
+static double nowSec(void) {
+    return CFAbsoluteTimeGetCurrent();
+}
 
 // Forward declarations
 @class GLStatusController;
@@ -188,16 +203,17 @@ static float clamp01f(float v) {
     if (!scr) return;
     NSRect f = scr.frame;
     NSRect target;
-    CGFloat barThick = 58.0;
-    CGFloat barLen = 280.0;
+    CGFloat barThick = 48.0;
+    CGFloat barH = f.size.height * 0.72;
+    CGFloat barW = f.size.width * 0.56;
     if (edgeBit == GL_EDGE_RIGHT) {
-        target = NSMakeRect(f.origin.x + f.size.width - barThick, f.origin.y + (f.size.height - barLen) / 2.0, barThick, barLen);
+        target = NSMakeRect(f.origin.x + f.size.width - barThick, f.origin.y + (f.size.height - barH) / 2.0, barThick, barH);
     } else if (edgeBit == GL_EDGE_LEFT) {
-        target = NSMakeRect(f.origin.x, f.origin.y + (f.size.height - barLen) / 2.0, barThick, barLen);
+        target = NSMakeRect(f.origin.x, f.origin.y + (f.size.height - barH) / 2.0, barThick, barH);
     } else if (edgeBit == GL_EDGE_TOP) {
-        target = NSMakeRect(f.origin.x + (f.size.width - barLen) / 2.0, f.origin.y + f.size.height - barThick - 24.0, barLen, barThick);
+        target = NSMakeRect(f.origin.x + (f.size.width - barW) / 2.0, f.origin.y + f.size.height - barThick - 24.0, barW, barThick);
     } else {
-        target = NSMakeRect(f.origin.x + (f.size.width - barLen) / 2.0, f.origin.y, barLen, barThick);
+        target = NSMakeRect(f.origin.x + (f.size.width - barW) / 2.0, f.origin.y, barW, barThick);
     }
     self.activeEdge = edgeBit;
     self.portalView.edgeBit = edgeBit;
@@ -411,9 +427,9 @@ static float clamp01f(float v) {
 // Menu Bar Icon & Embedded WKWebView Control Panel
 // ============================================================================
 
-@interface GLStatusController : NSObject <NSWindowDelegate>
+@interface GLStatusController : NSObject <NSWindowDelegate, WKUIDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
-@property (nonatomic, strong) NSPanel *panelWindow;
+@property (nonatomic, strong) NSWindow *panelWindow;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) NSTimer *clipTimer;
 @property (nonatomic, strong) NSTimer *permTimer;
@@ -427,6 +443,18 @@ static float clamp01f(float v) {
 - (instancetype)initWithURL:(NSString *)urlStr {
     self = [super init];
     if (self) {
+        // Minimal main menu so Cmd+C/V/X/A work inside WKWebView inputs
+        NSMenu *mainMenu = [[NSMenu alloc] init];
+        NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
+        NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+        [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+        [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+        [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+        [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+        [editMenuItem setSubmenu:editMenu];
+        [mainMenu addItem:editMenuItem];
+        [NSApp setMainMenu:mainMenu];
+
         self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
         NSStatusBarButton *btn = self.statusItem.button;
         btn.title = @"⇄";
@@ -437,11 +465,11 @@ static float clamp01f(float v) {
         [btn sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
 
         // Control Panel Window hosting WKWebView
-        NSRect panelRect = NSMakeRect(0, 0, 420, 620);
-        self.panelWindow = [[NSPanel alloc] initWithContentRect:panelRect
-                                                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskUtilityWindow
-                                                        backing:NSBackingStoreBuffered
-                                                          defer:NO];
+        NSRect panelRect = NSMakeRect(0, 0, 430, 640);
+        self.panelWindow = [[NSWindow alloc] initWithContentRect:panelRect
+                                                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
         self.panelWindow.title = @"GlideLink";
         self.panelWindow.titlebarAppearsTransparent = YES;
         self.panelWindow.movableByWindowBackground = YES;
@@ -451,6 +479,7 @@ static float clamp01f(float v) {
 
         WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
         self.webView = [[WKWebView alloc] initWithFrame:panelRect configuration:wcfg];
+        self.webView.UIDelegate = self;
         self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [self.panelWindow.contentView addSubview:self.webView];
 
@@ -462,6 +491,24 @@ static float clamp01f(float v) {
         }
     }
     return self;
+}
+
+// Enable native <input type="file"> inside WKWebView
+- (void)webView:(WKWebView *)webView
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = YES;
+    panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+    [panel beginSheetModalForWindow:self.panelWindow completionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK) {
+            completionHandler(panel.URLs);
+        } else {
+            completionHandler(nil);
+        }
+    }];
 }
 
 - (void)handleStatusClick:(id)sender {
@@ -542,9 +589,17 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
         return event;
     }
 
-    if (type == kCGEventLeftMouseDown) gLeftMouseDown = true;
+    double now = nowSec();
+
+    if (type == kCGEventLeftMouseDown) {
+        gLeftMouseDown = true;
+        gIsDraggingFiles = false;
+        NSPasteboard *dpb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+        gLastDragPBCount = dpb ? dpb.changeCount : -1;
+    }
     if (type == kCGEventLeftMouseUp) {
         gLeftMouseDown = false;
+        gIsDraggingFiles = false;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (gPortalWin && gPortalWin.isVisible) {
                 [gPortalWin orderOut:nil];
@@ -552,17 +607,22 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
         });
     }
 
-    // While controlled by a remote peer: real physical activity immediately reclaims control!
+    // While controlled by a remote peer: only reclaim on genuine local physical activity,
+    // NEVER on macOS echoes of our own injected mouse warps/moves!
     if (gControlled) {
+        bool recentlyInjected = (now - gLastInjectTime) < 0.22;
         bool physical = false;
-        if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged) {
-            int64_t dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
-            int64_t dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
-            if (llabs(dx) + llabs(dy) > 4) physical = true;
-        } else if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventKeyDown) {
-            physical = true;
+        if (!recentlyInjected) {
+            if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged) {
+                int64_t dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+                int64_t dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+                if (llabs(dx) + llabs(dy) > 18) physical = true;
+            } else if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventKeyDown) {
+                physical = true;
+            }
         }
         if (physical) {
+            gControlled = false;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                 goDarwinPhysicalActivity();
             });
@@ -603,6 +663,10 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
             return NULL;
         }
         if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged) {
+            // Ignore synthetic delta spikes caused by initial warp-to-center
+            if (now < gCaptureIgnoreUntil) {
+                return NULL;
+            }
             int16_t dx = (int16_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
             int16_t dy = (int16_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
             if (dx != 0 || dy != 0) {
@@ -635,15 +699,27 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
         return event;
     }
 
-    // Local mode: monitor linked edges for either (a) edge drag portal or (b) smooth cursor transition
+    // Local mode: monitor linked edges for (a) real file drag portal or (b) smooth cursor glide
     if (gLinkedEdges != 0 && (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged)) {
         CGPoint pt = CGEventGetLocation(event);
         CGRect scr = mainDisplayBounds();
 
         if (gLeftMouseDown || type == kCGEventLeftMouseDragged) {
-            // Near a linked edge while dragging -> show native NSDraggingDestination edge portal!
+            // Detect whether an actual Finder/app file drag started (prevents false popups when dragging windows!)
+            if (!gIsDraggingFiles) {
+                NSPasteboard *dpb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+                if (dpb && dpb.changeCount != gLastDragPBCount) {
+                    if ([dpb availableTypeFromArray:@[NSPasteboardTypeFileURL]] != nil) {
+                        gIsDraggingFiles = true;
+                    }
+                    gLastDragPBCount = dpb.changeCount;
+                }
+            }
+            if (!gIsDraggingFiles) {
+                return event;
+            }
             int nearEdge = 0;
-            CGFloat margin = 32.0;
+            CGFloat margin = 44.0;
             if ((gLinkedEdges & GL_EDGE_RIGHT)  && pt.x >= scr.origin.x + scr.size.width - margin)  nearEdge = GL_EDGE_RIGHT;
             else if ((gLinkedEdges & GL_EDGE_LEFT)   && pt.x <= scr.origin.x + margin)              nearEdge = GL_EDGE_LEFT;
             else if ((gLinkedEdges & GL_EDGE_TOP)    && pt.y <= scr.origin.y + margin)              nearEdge = GL_EDGE_TOP;
@@ -661,7 +737,11 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
             return event;
         }
 
-        // Normal cursor move hitting linked screen edge -> transition to remote peer!
+        // Cooldown right after returning to local screen so cursor never jitters back across the edge
+        if (now < gEdgeCooldownUntil || gEdgeHitInFlight) {
+            return event;
+        }
+
         int hitEdge = 0;
         float normPos = 0.5f;
         if ((gLinkedEdges & GL_EDGE_RIGHT) && pt.x >= scr.origin.x + scr.size.width - 2.0) {
@@ -679,6 +759,8 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
         }
 
         if (hitEdge != 0) {
+            gEdgeHitInFlight = true;
+            gEdgeCooldownUntil = now + 0.30;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                 goDarwinEdgeHit(hitEdge, normPos);
             });
@@ -723,18 +805,31 @@ static void pollClipboard(void) {
     gLastClipChangeCount = cc;
     if (cc == gIgnoreClipChangeCount) return;
 
-    // Priority 1: Files / Folders
+    // Priority 1: Files / Folders (ignore IME & app-internal scratch caches such as WeType, DoubaoIme, etc.)
     NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
     if (urls.count > 0) {
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
+        BOOL allScratchCache = YES;
         for (NSURL *u in urls) {
-            if (u.isFileURL && u.path.length > 0) [paths addObject:u.path];
+            if (u.isFileURL && u.path.length > 0) {
+                NSString *p = u.path;
+                BOOL isScratch = [p containsString:@"/Library/Caches/"] ||
+                                 [p containsString:@"/Library/Containers/"] ||
+                                 [p containsString:@"/Library/Group Containers/"] ||
+                                 [p containsString:@"/CrossDeviceClipboard/"] ||
+                                 [p containsString:@"/GlideLink/clipboard-cache/"];
+                if (!isScratch) allScratchCache = NO;
+                [paths addObject:p];
+            }
         }
-        if (paths.count > 0) {
+        if (paths.count > 0 && !allScratchCache) {
             NSString *joined = [paths componentsJoinedByString:@"\n"];
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 goDarwinClipboardFiles((char *)joined.UTF8String);
             });
+            return;
+        }
+        if (allScratchCache) {
             return;
         }
     }
@@ -828,6 +923,14 @@ void gl_darwin_set_linked_edges(int edgeMask) {
 }
 
 void gl_darwin_set_remote_capture(bool active) {
+    gEdgeHitInFlight = false;
+    if (active) {
+        gCaptureIgnoreUntil = nowSec() + 0.18;
+        gLastFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+    } else {
+        gEdgeCooldownUntil = nowSec() + 0.32;
+        gLastFlags = 0;
+    }
     gCapturing = active;
     dispatch_async(dispatch_get_main_queue(), ^{
         CGRect b = mainDisplayBounds();
@@ -843,12 +946,20 @@ void gl_darwin_set_remote_capture(bool active) {
 }
 
 void gl_darwin_set_controlled_by_remote(bool active) {
+    if (active) {
+        gLastInjectTime = nowSec();
+    } else {
+        gEdgeCooldownUntil = nowSec() + 0.30;
+    }
     gControlled = active;
 }
 
 void gl_darwin_warp_cursor_norm(float normX, float normY) {
     CGRect b = mainDisplayBounds();
     CGPoint pt = CGPointMake(b.origin.x + clamp01f(normX) * b.size.width, b.origin.y + clamp01f(normY) * b.size.height);
+    gLastInjectTime = nowSec();
+    gLastInjectX = pt.x;
+    gLastInjectY = pt.y;
     CGWarpMouseCursorPosition(pt);
 }
 
@@ -866,25 +977,29 @@ int gl_darwin_inject_mouse_rel(int16_t dx, int16_t dy, float *outNormPos) {
     if (nx <= b.origin.x && (gLinkedEdges & GL_EDGE_LEFT)) {
         hitEdge = GL_EDGE_LEFT;
         normPos = clamp01f((float)((ny - b.origin.y) / b.size.height));
-        nx = b.origin.x + 1;
+        nx = b.origin.x + 2;
     } else if (nx >= b.origin.x + b.size.width - 1 && (gLinkedEdges & GL_EDGE_RIGHT)) {
         hitEdge = GL_EDGE_RIGHT;
         normPos = clamp01f((float)((ny - b.origin.y) / b.size.height));
-        nx = b.origin.x + b.size.width - 2;
+        nx = b.origin.x + b.size.width - 3;
     } else if (ny <= b.origin.y && (gLinkedEdges & GL_EDGE_TOP)) {
         hitEdge = GL_EDGE_TOP;
         normPos = clamp01f((float)((nx - b.origin.x) / b.size.width));
-        ny = b.origin.y + 1;
+        ny = b.origin.y + 2;
     } else if (ny >= b.origin.y + b.size.height - 1 && (gLinkedEdges & GL_EDGE_BOTTOM)) {
         hitEdge = GL_EDGE_BOTTOM;
         normPos = clamp01f((float)((nx - b.origin.x) / b.size.width));
-        ny = b.origin.y + b.size.height - 2;
+        ny = b.origin.y + b.size.height - 3;
     }
 
     if (nx < b.origin.x) nx = b.origin.x;
     if (nx > b.origin.x + b.size.width - 1) nx = b.origin.x + b.size.width - 1;
     if (ny < b.origin.y) ny = b.origin.y;
     if (ny > b.origin.y + b.size.height - 1) ny = b.origin.y + b.size.height - 1;
+
+    gLastInjectTime = nowSec();
+    gLastInjectX = nx;
+    gLastInjectY = ny;
 
     CGEventType moveType = gLeftMouseDown ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
     CGEventRef ev = CGEventCreateMouseEvent(NULL, moveType, CGPointMake(nx, ny), kCGMouseButtonLeft);
@@ -898,6 +1013,7 @@ int gl_darwin_inject_mouse_rel(int16_t dx, int16_t dy, float *outNormPos) {
 }
 
 void gl_darwin_inject_mouse_button(uint8_t button, bool down) {
+    gLastInjectTime = nowSec();
     CGEventRef curEv = CGEventCreate(NULL);
     CGPoint pt = CGEventGetLocation(curEv);
     CFRelease(curEv);
@@ -924,6 +1040,7 @@ void gl_darwin_inject_mouse_button(uint8_t button, bool down) {
 }
 
 void gl_darwin_inject_mouse_wheel(int16_t dx, int16_t dy) {
+    gLastInjectTime = nowSec();
     CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, (int32_t)dy, (int32_t)dx);
     if (ev) {
         CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GL_MAGIC_TAG);
@@ -933,6 +1050,7 @@ void gl_darwin_inject_mouse_wheel(int16_t dx, int16_t dy) {
 }
 
 void gl_darwin_inject_key(uint16_t macKeyCode, bool down, uint16_t mods) {
+    gLastInjectTime = nowSec();
     CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)macKeyCode, down);
     if (ev) {
         CGEventSetFlags(ev, modMaskToCGFlags(mods));

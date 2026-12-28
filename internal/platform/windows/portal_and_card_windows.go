@@ -167,18 +167,19 @@ func (d *Driver) showPortalOnEdge(edge identity.Edge) {
 		return
 	}
 	w, h := d.ScreenSize()
-	thick := int32(60)
-	length := int32(280)
+	thick := int32(52)
+	barH := int32(float32(h) * 0.72)
+	barW := int32(float32(w) * 0.56)
 	var x, y, cw, ch int32
 	switch edge {
 	case identity.EdgeRight:
-		x, y, cw, ch = int32(w)-thick, (int32(h)-length)/2, thick, length
+		x, y, cw, ch = int32(w)-thick, (int32(h)-barH)/2, thick, barH
 	case identity.EdgeLeft:
-		x, y, cw, ch = 0, (int32(h)-length)/2, thick, length
+		x, y, cw, ch = 0, (int32(h)-barH)/2, thick, barH
 	case identity.EdgeTop:
-		x, y, cw, ch = (int32(w)-length)/2, 0, length, thick
+		x, y, cw, ch = (int32(w)-barW)/2, 0, barW, thick
 	case identity.EdgeBottom:
-		x, y, cw, ch = (int32(w)-length)/2, int32(h)-thick, length, thick
+		x, y, cw, ch = (int32(w)-barW)/2, int32(h)-thick, barW, thick
 	}
 	d.activePortalEdge = edge
 	procSetWindowPos.Call(d.portalHwnd, hwndTopmost, uintptr(x), uintptr(y), uintptr(cw), uintptr(ch), swpNoActivate|swpShowWindow)
@@ -187,6 +188,18 @@ func (d *Driver) showPortalOnEdge(edge identity.Edge) {
 		procSetWindowRgn.Call(d.portalHwnd, rgn, 1)
 	}
 	procInvalidateRect.Call(d.portalHwnd, 0, 1)
+}
+
+func createUIFont(height int32, weight int32) uintptr {
+	f, _, _ := procCreateFontW.Call(
+		uintptr(uint32(-height)), 0, 0, 0,
+		uintptr(weight), 0, 0, 0,
+		1, // DEFAULT_CHARSET
+		0, 0, 5, // CLEARTYPE_QUALITY
+		0,
+		uintptr(unsafe.Pointer(utf16Ptr("Microsoft YaHei UI"))),
+	)
+	return f
 }
 
 func (d *Driver) paintPortal(hwnd uintptr) {
@@ -200,14 +213,25 @@ func (d *Driver) paintPortal(hwnd uintptr) {
 	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), brush)
 	procDeleteObject.Call(brush)
 
+	font := createUIFont(16, 600)
+	var oldFont uintptr
+	if font != 0 {
+		oldFont, _, _ = procSelectObject.Call(hdc, font)
+	}
 	procSetBkMode.Call(hdc, transparentBk)
 	procSetTextColor.Call(hdc, rgb(255, 255, 255))
-	label := "拖\n放\n传\n输"
+	label := "松\n手\n传\n输"
 	if d.activePortalEdge == identity.EdgeTop || d.activePortalEdge == identity.EdgeBottom {
-		label = "拖到此处传给对面设备"
+		label = "拖到此处松手传给对面设备"
 	}
 	txt := syscall.StringToUTF16(label)
 	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&txt[0])), uintptr(len(txt)-1), uintptr(unsafe.Pointer(&rc)), dtCenter|dtVCenter|dtWordBreak)
+	if oldFont != 0 {
+		procSelectObject.Call(hdc, oldFont)
+	}
+	if font != 0 {
+		procDeleteObject.Call(font)
+	}
 }
 
 func (d *Driver) positionAndShowCard(st platform.FloatingCardState) {
@@ -291,15 +315,35 @@ func (d *Driver) paintCard(hwnd uintptr) {
 		sub = fmt.Sprintf("接收中 %.0f%% · %s/s", pct*100, formatBytes(st.SpeedBps))
 	}
 
+	titleFont := createUIFont(15, 600)
+	subFont := createUIFont(12, 400)
+	var oldFont uintptr
+	if titleFont != 0 {
+		oldFont, _, _ = procSelectObject.Call(hdc, titleFont)
+	}
+
 	procSetTextColor.Call(hdc, rgb(255, 255, 255))
 	tRc := rect{Left: 14, Top: 14, Right: rc.Right - 14, Bottom: 38}
 	t16 := syscall.StringToUTF16(title)
 	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&t16[0])), uintptr(len(t16)-1), uintptr(unsafe.Pointer(&tRc)), dtSingleLine|dtEndEllipsis)
 
+	if subFont != 0 {
+		procSelectObject.Call(hdc, subFont)
+	}
 	procSetTextColor.Call(hdc, rgb(186, 195, 212))
 	sRc := rect{Left: 14, Top: 40, Right: rc.Right - 14, Bottom: 60}
 	s16 := syscall.StringToUTF16(sub)
 	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&s16[0])), uintptr(len(s16)-1), uintptr(unsafe.Pointer(&sRc)), dtSingleLine|dtEndEllipsis)
+
+	if oldFont != 0 {
+		procSelectObject.Call(hdc, oldFont)
+	}
+	if titleFont != 0 {
+		procDeleteObject.Call(titleFont)
+	}
+	if subFont != 0 {
+		procDeleteObject.Call(subFont)
+	}
 
 	// Progress track
 	if st.Status == "transferring" {

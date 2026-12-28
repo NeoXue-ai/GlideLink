@@ -251,7 +251,8 @@ func dibToPNG(dib []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// pngToDIB encodes a PNG into a 32-bit BI_RGB Win32 CF_DIB buffer.
+// pngToDIB encodes a PNG into a universally compatible 24-bit BI_RGB Win32 CF_DIB buffer
+// (works across MS Paint, WinForms GetImage, WeChat, Feishu, Word, and Chrome).
 func pngToDIB(pngData []byte) ([]byte, error) {
 	img, err := png.Decode(bytes.NewReader(pngData))
 	if err != nil {
@@ -259,13 +260,13 @@ func pngToDIB(pngData []byte) ([]byte, error) {
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	rowStride := w * 4
+	rowStride := (w*3 + 3) &^ 3
 	out := make([]byte, 40+rowStride*h)
 	binary.LittleEndian.PutUint32(out[0:4], 40)
 	binary.LittleEndian.PutUint32(out[4:8], uint32(w))
 	binary.LittleEndian.PutUint32(out[8:12], uint32(h)) // bottom-up DIB
 	binary.LittleEndian.PutUint16(out[12:14], 1)
-	binary.LittleEndian.PutUint16(out[14:16], 32)
+	binary.LittleEndian.PutUint16(out[14:16], 24)
 	binary.LittleEndian.PutUint32(out[20:24], uint32(rowStride*h))
 
 	for y := 0; y < h; y++ {
@@ -273,11 +274,24 @@ func pngToDIB(pngData []byte) ([]byte, error) {
 		rowOff := 40 + dstY*rowStride
 		for x := 0; x < w; x++ {
 			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			off := rowOff + x*4
-			out[off] = byte(bl >> 8)
-			out[off+1] = byte(g >> 8)
-			out[off+2] = byte(r >> 8)
-			out[off+3] = byte(a >> 8)
+			// Composite premultiplied alpha cleanly onto white for opaque 24-bit DIB
+			invA := 0xffff - a
+			cr := (r + invA) >> 8
+			cg := (g + invA) >> 8
+			cb := (bl + invA) >> 8
+			if cr > 255 {
+				cr = 255
+			}
+			if cg > 255 {
+				cg = 255
+			}
+			if cb > 255 {
+				cb = 255
+			}
+			off := rowOff + x*3
+			out[off] = byte(cb)
+			out[off+1] = byte(cg)
+			out[off+2] = byte(cr)
 		}
 	}
 	return out, nil

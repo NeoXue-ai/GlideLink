@@ -1,6 +1,12 @@
 package clipboard
 
-import "testing"
+import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
+	"testing"
+)
 
 func TestGuardSuppressesEchoAndAllowsNewCopies(t *testing.T) {
 	g := NewGuard()
@@ -26,3 +32,24 @@ func TestGuardSuppressesEchoAndAllowsNewCopies(t *testing.T) {
 		t.Fatal("subsequent fresh local copy should broadcast")
 	}
 }
+
+func TestImageHashInvariantAcrossPNGCompressionLevels(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: 59, G: 130, B: 246, A: 255})
+		}
+	}
+	var bFast, bBest bytes.Buffer
+	_ = (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&bFast, img)
+	_ = (&png.Encoder{CompressionLevel: png.BestCompression}).Encode(&bBest, img)
+	if bytes.Equal(bFast.Bytes(), bBest.Bytes()) {
+		t.Fatal("expected different raw PNG encodings")
+	}
+	h1 := (Content{Kind: KindImage, PNG: bFast.Bytes()}).Hash()
+	h2 := (Content{Kind: KindImage, PNG: bBest.Bytes()}).Hash()
+	if h1 != h2 {
+		t.Fatalf("expected identical canonical pixel hash across PNG encoders, got %s != %s", h1, h2)
+	}
+}
+

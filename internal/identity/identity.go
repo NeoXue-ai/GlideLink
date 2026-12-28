@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -13,7 +14,9 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -128,6 +131,7 @@ func LoadOrCreate(dir string) (*Store, error) {
 	s := &Store{dir: dir}
 	cfgPath := filepath.Join(dir, "config.json")
 	if raw, err := os.ReadFile(cfgPath); err == nil {
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 		_ = json.Unmarshal(raw, &s.cfg)
 	}
 
@@ -140,7 +144,7 @@ func LoadOrCreate(dir string) (*Store, error) {
 		s.cfg.DeviceID = id
 		changed = true
 	}
-	if s.cfg.DeviceName == "" {
+	if s.cfg.DeviceName == "" || net.ParseIP(s.cfg.DeviceName) != nil {
 		s.cfg.DeviceName = detectDeviceName()
 		changed = true
 	}
@@ -180,8 +184,17 @@ func LoadOrCreate(dir string) (*Store, error) {
 }
 
 func detectDeviceName() string {
+	if runtime.GOOS == "darwin" {
+		for _, key := range []string{"ComputerName", "LocalHostName"} {
+			if out, err := exec.Command("/usr/sbin/scutil", "--get", key).Output(); err == nil {
+				if name := strings.TrimSpace(string(out)); name != "" && net.ParseIP(name) == nil {
+					return name
+				}
+			}
+		}
+	}
 	host, err := os.Hostname()
-	if err != nil || host == "" {
+	if err != nil || host == "" || net.ParseIP(host) != nil {
 		return "GlideLink-" + runtime.GOOS
 	}
 	host = strings.TrimSuffix(host, ".local")

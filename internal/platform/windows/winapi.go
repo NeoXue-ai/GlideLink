@@ -43,6 +43,7 @@ const (
 	wmAppHideCard      = 0x8005
 	wmAppUpdateTray    = 0x8006
 	wmAppStop          = 0x8007
+	wmAppSetClipboard  = 0x8008
 
 	wsPopup     = 0x80000000
 	wsVisible   = 0x10000000
