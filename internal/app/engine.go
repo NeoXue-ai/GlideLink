@@ -475,11 +475,20 @@ func (e *Engine) UpdateSettings(fn func(*identity.Settings)) error {
 
 // LinkEdge assigns peerID to edge on this device and sends reciprocal TopologySync to the peer.
 func (e *Engine) LinkEdge(edge identity.Edge, peerID string) error {
+	prevPeerID := e.store.Settings().EdgeLinks[edge]
 	if err := e.store.SetEdgeLink(edge, peerID); err != nil {
 		return err
 	}
 	e.syncDriverLinkedEdges()
 
+	if prevPeerID != "" && prevPeerID != peerID {
+		if oldPS, ok := e.transport.Session(prevPeerID); ok {
+			_ = oldPS.SendJSON(protocol.MsgTopologySync, protocol.TopologySyncPayload{
+				SenderEdge: string(edge),
+				Unlink:     true,
+			})
+		}
+	}
 	if peerID != "" {
 		if ps, ok := e.transport.Session(peerID); ok {
 			_ = ps.SendJSON(protocol.MsgTopologySync, protocol.TopologySyncPayload{

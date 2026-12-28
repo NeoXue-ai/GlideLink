@@ -18,14 +18,20 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
 
 echo "==> 2/5 生成原生 macOS (.icns) 与 Windows (.syso) 多分辨率应用图标"
 mkdir -p "$ICONSET_DIR"
-swift "$ROOT_DIR/packaging/generate-icon.swift" "$DIST_DIR/.icon-1024.png"
-for sz in 16 24 32 48 64 128 256 512; do
-  sips -z $sz $sz "$DIST_DIR/.icon-1024.png" --out "$DIST_DIR/.win-${sz}.png" >/dev/null
+MAC_SRC="$ROOT_DIR/packaging/assets/icon-macos.png"
+WIN_SRC="$ROOT_DIR/packaging/assets/icon-windows.png"
+if [[ ! -f "$MAC_SRC" || ! -f "$WIN_SRC" ]]; then
+  swift "$ROOT_DIR/packaging/generate-icon.swift" "$DIST_DIR/.icon-1024.png"
+  MAC_SRC="$DIST_DIR/.icon-1024.png"
+  WIN_SRC="$DIST_DIR/.icon-1024.png"
+fi
+for sz in 16 24 32 48 64 256; do
+  sips -z $sz $sz "$WIN_SRC" --out "$DIST_DIR/.win-${sz}.png" >/dev/null
 done
 for sz in 16 32 128 256 512; do
-  cp "$DIST_DIR/.win-${sz}.png" "$ICONSET_DIR/icon_${sz}x${sz}.png"
+  sips -z $sz $sz "$MAC_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
   dbl=$((sz * 2))
-  sips -z $dbl $dbl "$DIST_DIR/.icon-1024.png" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+  sips -z $dbl $dbl "$MAC_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET_DIR" -o "$DIST_DIR/.AppIcon.icns"
 go run "$ROOT_DIR/packaging/gen-win-rsrc.go" "$ROOT_DIR/cmd/glidelink" \

@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="theme-color" content="#0b0e16" />
-<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<link rel="icon" type="image/png" href="/app-icon.png" />
 <title>GlideLink</title>
 <style>
   :root {
@@ -55,12 +55,12 @@
   }
   .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
   .logo-wrap {
-    width: 36px; height: 36px; border-radius: 11px; flex-shrink: 0;
-    background: linear-gradient(135deg, #06b6d4 0%, #3b82f6 52%, #7c3aed 100%);
+    width: 38px; height: 38px; border-radius: 10px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: center;
-    box-shadow: 0 6px 20px rgba(34, 211, 238, 0.25), inset 0 1px 0 rgba(255,255,255,0.35);
+    overflow: hidden;
+    filter: drop-shadow(0 5px 14px rgba(56, 189, 248, 0.28));
   }
-  .logo-wrap svg { width: 20px; height: 20px; }
+  .logo-wrap img { width: 100%; height: 100%; object-fit: contain; display: block; }
   .brand-text { min-width: 0; }
   .brand-row { display: flex; align-items: center; gap: 7px; }
   .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
@@ -161,12 +161,13 @@
   }
   .grid-stage {
     display: grid;
-    grid-template-columns: 1fr 1.24fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1fr);
     grid-template-rows: 46px 76px 46px;
     gap: 9px; align-items: stretch;
   }
   .slot {
     position: relative;
+    min-width: 0;
     border: 1px dashed rgba(255,255,255,0.12);
     border-radius: 11px;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -202,6 +203,7 @@
   }
   .self-box {
     grid-column: 2; grid-row: 2;
+    min-width: 0;
     background: linear-gradient(155deg, rgba(30, 41, 66, 0.95), rgba(18, 24, 39, 0.95));
     border: 1.5px solid rgba(59, 130, 246, 0.55); border-radius: 13px;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -393,10 +395,7 @@
   <div class="header">
     <div class="brand">
       <div class="logo-wrap">
-        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M5 9h13M14 5l4 4-4 4"/>
-          <path d="M19 15H6M10 11l-4 4 4 4"/>
-        </svg>
+        <img src="/app-icon.png" alt="GlideLink" />
       </div>
       <div class="brand-text">
         <div class="brand-row">
@@ -684,7 +683,7 @@ function render(st) {
     const p = pid ? peerById[pid] : null;
     el.className = 'slot slot-' + edge + (p ? ' filled' : '') + (topo.mode === 'controlling_remote' && topo.activeEdge === edge ? ' active-cursor' : '');
     if (p) {
-      el.innerHTML = `<div style="display:flex;align-items:center;gap:4px;max-width:100%"><span style="opacity:.85;display:flex;flex-shrink:0">${devIcon(p.os)}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</span></div><div style="font-size:10px;opacity:0.78;margin-top:2px">${p.connected ? '已连 · ' + osLabel(p.os) : '离线'}</div>`;
+      el.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;gap:4px;max-width:100%;min-width:0;overflow:hidden"><span style="opacity:.85;display:flex;flex-shrink:0">${devIcon(p.os)}</span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</span></div><div style="font-size:10px;opacity:0.78;margin-top:2px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${p.connected ? '已连 · ' + osLabel(p.os) : '离线'}</div>`;
     } else {
       el.textContent = edgeNames[edge];
     }
