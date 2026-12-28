@@ -409,81 +409,6 @@ static inline NSPoint glEdgeToViewPt(int edgeBit, CGFloat W, CGFloat H, CGFloat 
         }
     }
 
-    // 7. Upright Frosted Dark-Glass Capsule Pill floating smoothly beside the hotspot
-    if (a > 0.08) {
-        NSString *badgeText = nil;
-        if (self.burstActive) {
-            badgeText = self.isReceive ? @"⚡ 正在接收跨屏文件" : @"✦ 已发射至对面设备";
-        } else if (self.isReceive) {
-            if (self.phase >= 2) {
-                badgeText = @"⚡ 跨屏传送门已开启";
-            } else if (self.peerName.length > 0) {
-                badgeText = [NSString stringWithFormat:@"✦ %@ 拖入文件", self.peerName];
-            } else {
-                badgeText = @"✦ 对面正在拖入文件";
-            }
-        } else {
-            if (self.phase >= 2) {
-                badgeText = (self.edgeBit == GL_EDGE_LEFT) ? @"⬅ 松手跨屏传送" : @"松手跨屏传送 ➔";
-            } else if (self.peerName.length > 0) {
-                badgeText = [NSString stringWithFormat:@"✦ 拖至边缘传给 %@", self.peerName];
-            } else {
-                badgeText = @"✦ 拖至边缘跨屏传送";
-            }
-        }
-
-        NSMutableParagraphStyle *bps = [[NSMutableParagraphStyle alloc] init];
-        bps.alignment = NSTextAlignmentCenter;
-        bps.lineBreakMode = NSLineBreakByTruncatingTail;
-        NSDictionary *attrs = @{
-            NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.96 * a],
-            NSParagraphStyleAttributeName: bps
-        };
-        NSSize ts = [badgeText sizeWithAttributes:attrs];
-        CGFloat pillW = MIN(192.0, MAX(124.0, ts.width + 26.0));
-        CGFloat pillH = 34.0;
-        CGFloat px = 0, py = 0;
-
-        if (self.edgeBit == GL_EDGE_RIGHT) {
-            px = W - pillW - 14.0 - 6.0 * hov;
-            py = sc - pillH / 2.0;
-        } else if (self.edgeBit == GL_EDGE_LEFT) {
-            px = 14.0 + 6.0 * hov;
-            py = sc - pillH / 2.0;
-        } else if (self.edgeBit == GL_EDGE_TOP) {
-            px = sc - pillW / 2.0;
-            py = 18.0 + 6.0 * hov;
-        } else {
-            px = sc - pillW / 2.0;
-            py = H - pillH - 18.0 - 6.0 * hov;
-        }
-        if (px < 8.0) px = 8.0;
-        if (px + pillW > W - 8.0) px = W - pillW - 8.0;
-        if (py < 42.0) py = 42.0;
-        if (py + pillH > H - 42.0) py = H - pillH - 42.0;
-
-        NSRect pillRect = NSMakeRect(px, py, pillW, pillH);
-        NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:17.0 yRadius:17.0];
-
-        CGContextSaveGState(ctx);
-        CGColorRef pillGlow = CGColorCreateSRGB(c1r, c1g, c1b, (0.35 + 0.40 * hov) * a);
-        CGContextSetShadowWithColor(ctx, CGSizeZero, 14.0 + 8.0 * hov, pillGlow);
-        CGColorRelease(pillGlow);
-
-        [[NSColor colorWithRed:0.05 green:0.07 blue:0.12 alpha:(0.82 + 0.10 * hov) * a] setFill];
-        [pillPath fill];
-        CGContextRestoreGState(ctx);
-
-        // Luminous hairline capsule border
-        [[NSColor colorWithRed:c1r green:c1g blue:c1b alpha:(0.58 + 0.38 * hov) * a] setStroke];
-        [pillPath setLineWidth:1.25 + 0.5 * hov];
-        [pillPath stroke];
-
-        NSRect textRect = NSMakeRect(px + 10.0, py + (pillH - ts.height) / 2.0 - 0.5, pillW - 20.0, ts.height);
-        [badgeText drawInRect:textRect withAttributes:attrs];
-    }
-
     CGColorSpaceRelease(cs);
 }
 
@@ -520,7 +445,7 @@ static inline NSPoint glEdgeToViewPt(int edgeBit, CGFloat W, CGFloat H, CGFloat 
     NSScreen *scr = [NSScreen mainScreen];
     if (!scr) return;
     NSRect f = scr.frame;
-    CGFloat depth = 220.0;
+    CGFloat depth = 188.0;
     NSRect target;
     if (edgeBit == GL_EDGE_RIGHT) {
         target = NSMakeRect(f.origin.x + f.size.width - depth, f.origin.y, depth, f.size.height);
