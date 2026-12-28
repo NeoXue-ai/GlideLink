@@ -3,8 +3,10 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,6 +24,7 @@ type PeerInfo struct {
 	Name        string    `json:"name"`
 	OS          string    `json:"os"`
 	IP          string    `json:"ip"`
+	IPs         []string  `json:"ips,omitempty"`
 	ControlPort int       `json:"controlPort"`
 	DataPort    int       `json:"dataPort"`
 	CertSHA256  string    `json:"certSha256"`
@@ -31,15 +34,16 @@ type PeerInfo struct {
 }
 
 type beaconPacket struct {
-	Magic       string `json:"m"`
-	DeviceID    string `json:"id"`
-	Name        string `json:"name"`
-	OS          string `json:"os"`
-	ControlPort int    `json:"cp"`
-	DataPort    int    `json:"dp"`
-	CertSHA256  string `json:"fp"`
-	ScreenW     int    `json:"sw"`
-	ScreenH     int    `json:"sh"`
+	Magic       string   `json:"m"`
+	DeviceID    string   `json:"id"`
+	Name        string   `json:"name"`
+	OS          string   `json:"os"`
+	IPs         []string `json:"ips,omitempty"`
+	ControlPort int      `json:"cp"`
+	DataPort    int      `json:"dp"`
+	CertSHA256  string   `json:"fp"`
+	ScreenW     int      `json:"sw"`
+	ScreenH     int      `json:"sh"`
 }
 
 // Config configures the LAN discovery service.
@@ -123,7 +127,9 @@ func (s *Service) InjectPeer(p PeerInfo) {
 	p.LastSeen = time.Now()
 	s.mu.Lock()
 	prev, exists := s.peers[p.DeviceID]
-	changed := !exists || prev.IP != p.IP || prev.Name != p.Name || prev.ControlPort != p.ControlPort || prev.CertSHA256 != p.CertSHA256
+	mergedIPs := mergeUniqueIPs(p.IP, p.IPs, prev.IPs)
+	p.IPs = mergedIPs
+	changed := !exists || prev.IP != p.IP || len(prev.IPs) != len(p.IPs) || prev.Name != p.Name || prev.ControlPort != p.ControlPort || prev.CertSHA256 != p.CertSHA256
 	s.peers[p.DeviceID] = p
 	s.mu.Unlock()
 	if changed && s.cfg.OnChange != nil {
@@ -143,6 +149,7 @@ func (s *Service) encodeBeacon() ([]byte, error) {
 		DeviceID:    s.cfg.DeviceID,
 		Name:        s.cfg.Name,
 		OS:          s.cfg.OS,
+		IPs:         LocalIPv4s(),
 		ControlPort: s.cfg.ControlPort,
 		DataPort:    s.cfg.DataPort,
 		CertSHA256:  s.cfg.CertSHA256,
@@ -165,6 +172,7 @@ func (s *Service) handlePacket(data []byte, srcIP string) {
 		Name:        pkt.Name,
 		OS:          pkt.OS,
 		IP:          srcIP,
+		IPs:         mergeUniqueIPs(srcIP, pkt.IPs, nil),
 		ControlPort: pkt.ControlPort,
 		DataPort:    pkt.DataPort,
 		CertSHA256:  pkt.CertSHA256,
@@ -294,31 +302,190 @@ func broadcastTargets(port int) []*net.UDPAddr {
 	return out
 }
 
+// LocalIPv4s returns all active real-interface LAN IPv4 addresses sorted with lowest-latency
+// wired/Thunderbolt interfaces first, skipping VPN/VM/virtual adapters.
+func LocalIPv4s() []string {
+	type cand struct {
+		ip   string
+		prio int
+	}
+	var cands []cand
+	seen := map[string]struct{}{}
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			if isVirtualInterface(iface.Name) {
+				continue
+			}
+			prio := interfacePriority(iface.Name)
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				ip4 := ipNet.IP.To4()
+				if ip4 == nil || ip4.IsLoopback() || isVPNIP(ip4) {
+					continue
+				}
+				s := ip4.String()
+				if _, dup := seen[s]; dup {
+					continue
+				}
+				seen[s] = struct{}{}
+				p := prio
+				// Link-local 169.254.x.x on Thunderbolt Bridge / direct Ethernet is a direct peer link!
+				if ip4[0] == 169 && ip4[1] == 254 {
+					p += 2
+				}
+				cands = append(cands, cand{ip: s, prio: p})
+			}
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].prio != cands[j].prio {
+			return cands[i].prio > cands[j].prio
+		}
+		return cands[i].ip < cands[j].ip
+	})
+	out := make([]string, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.ip)
+	}
+	return out
+}
+
+// PickFastestIP probes candidate peer IPs in parallel over TCP and returns the lowest-RTT reachable IP.
+// Allows automatic upgrade to Thunderbolt Bridge / Ethernet when multiple links exist alongside Wi-Fi.
+func PickFastestIP(ctx context.Context, ips []string, port int) (string, time.Duration, bool) {
+	if len(ips) == 0 || port <= 0 {
+		return "", 0, false
+	}
+	type result struct {
+		ip  string
+		rtt time.Duration
+		ok  bool
+	}
+	pctx, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
+	defer cancel()
+
+	ch := make(chan result, len(ips))
+	for _, ip := range ips {
+		ip := strings.TrimSpace(ip)
+		if ip == "" {
+			ch <- result{}
+			continue
+		}
+		go func(target string) {
+			d := net.Dialer{Timeout: 400 * time.Millisecond}
+			t0 := time.Now()
+			c, err := d.DialContext(pctx, "tcp4", fmt.Sprintf("%s:%d", target, port))
+			if err != nil {
+				ch <- result{}
+				return
+			}
+			rtt := time.Since(t0)
+			_ = c.Close()
+			ch <- result{ip: target, rtt: rtt, ok: true}
+		}(ip)
+	}
+
+	var bestIP string
+	var bestRTT time.Duration
+	found := false
+	for i := 0; i < len(ips); i++ {
+		r := <-ch
+		if r.ok && (!found || r.rtt < bestRTT) {
+			bestIP = r.ip
+			bestRTT = r.rtt
+			found = true
+		}
+	}
+	return bestIP, bestRTT, found
+}
+
+func isVirtualInterface(name string) bool {
+	n := strings.ToLower(name)
+	for _, kw := range []string{
+		"utun", "awdl", "llw", "anpi", "ap1", "tailscale", "tun", "tap",
+		"vmware", "vmnet", "virtualbox", "vbox", "docker", "vethernet",
+		"hyper-v", "wsl", "zerotier", "wireguard", "wintun", "hamachi",
+		"wi-fi direct", "bluetooth",
+	} {
+		if strings.Contains(n, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func interfacePriority(name string) int {
+	n := strings.ToLower(name)
+	switch {
+	case strings.Contains(n, "bridge") || strings.Contains(n, "thunderbolt") || strings.Contains(n, "usb4"):
+		return 30
+	case strings.Contains(n, "eth") || strings.Contains(n, "以太网") || strings.Contains(n, "lan") || strings.Contains(n, "usb"):
+		return 20
+	case strings.Contains(n, "wlan") || strings.Contains(n, "wi-fi") || n == "en0":
+		return 10
+	default:
+		return 15
+	}
+}
+
+func isVPNIP(ip4 net.IP) bool {
+	// Skip Tailscale / CGNAT 100.64.0.0/10 and benchmark/VPN synthetic subnets
+	return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}
+
+func mergeUniqueIPs(primary string, a, b []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		ip4 := net.ParseIP(s).To4()
+		if ip4 == nil || ip4.IsLoopback() || isVPNIP(ip4) {
+			return
+		}
+		k := ip4.String()
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	add(primary)
+	for _, s := range a {
+		add(s)
+	}
+	for _, s := range b {
+		add(s)
+	}
+	return out
+}
+
 // LocalIPv4 returns the best non-loopback LAN IPv4 address for display in the UI.
 func LocalIPv4() string {
 	conn, err := net.Dial("udp4", "8.8.8.8:80")
 	if err == nil {
 		defer conn.Close()
 		if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil {
-			return ua.IP.String()
-		}
-	}
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return "127.0.0.1"
-	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, _ := iface.Addrs()
-		for _, a := range addrs {
-			if ipNet, ok := a.(*net.IPNet); ok {
-				if ip4 := ipNet.IP.To4(); ip4 != nil {
-					return ip4.String()
-				}
+			if ip4 := ua.IP.To4(); ip4 != nil && !isVPNIP(ip4) {
+				return ip4.String()
 			}
 		}
+	}
+	if ips := LocalIPv4s(); len(ips) > 0 {
+		return ips[0]
 	}
 	return "127.0.0.1"
 }

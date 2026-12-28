@@ -28,6 +28,7 @@ const (
 	MsgMouseWheel     uint8 = 0x15
 	MsgKeyEvent       uint8 = 0x16
 	MsgReclaimControl uint8 = 0x17
+	MsgMouseSync      uint8 = 0x18 // idempotent cumulative (epoch, cumX, cumY) sync before clicks
 	MsgClipboardMeta  uint8 = 0x20
 	MsgTransferOffer  uint8 = 0x30
 	MsgTransferCancel uint8 = 0x31
@@ -191,6 +192,26 @@ func DecodeKeyEvent(b []byte) (hid uint16, down bool, mods uint16, err error) {
 	return binary.BigEndian.Uint16(b[0:2]), b[2] != 0, binary.BigEndian.Uint16(b[3:5]), nil
 }
 
+// EncodeMouseSync encodes an idempotent cumulative cursor state (epoch, moveSeq, cumX, cumY).
+func EncodeMouseSync(epoch uint16, moveSeq uint32, cumX, cumY int32) []byte {
+	var b [14]byte
+	binary.BigEndian.PutUint16(b[0:2], epoch)
+	binary.BigEndian.PutUint32(b[2:6], moveSeq)
+	binary.BigEndian.PutUint32(b[6:10], uint32(cumX))
+	binary.BigEndian.PutUint32(b[10:14], uint32(cumY))
+	return b[:]
+}
+
+func DecodeMouseSync(b []byte) (epoch uint16, moveSeq uint32, cumX, cumY int32, err error) {
+	if len(b) != 14 {
+		return 0, 0, 0, 0, fmt.Errorf("invalid mouse sync len %d", len(b))
+	}
+	return binary.BigEndian.Uint16(b[0:2]),
+		binary.BigEndian.Uint32(b[2:6]),
+		int32(binary.BigEndian.Uint32(b[6:10])),
+		int32(binary.BigEndian.Uint32(b[10:14])), nil
+}
+
 // JSON control payloads.
 
 type HelloPayload struct {
@@ -202,6 +223,7 @@ type HelloPayload struct {
 	ScreenH     int    `json:"screenH"`
 	DataPort    int    `json:"dataPort"`
 	ControlPort int    `json:"controlPort"`
+	UDPPort     int    `json:"udpPort,omitempty"`
 }
 
 type PairRequestPayload struct {
@@ -226,8 +248,9 @@ type PairResultPayload struct {
 }
 
 type ScreenTransitionPayload struct {
-	Edge    string  `json:"edge"`    // edge being entered or left ("left","right","top","bottom")
-	NormPos float32 `json:"normPos"` // 0.0 .. 1.0 along the edge
+	Edge    string  `json:"edge"`            // edge being entered or left ("left","right","top","bottom")
+	NormPos float32 `json:"normPos"`         // 0.0 .. 1.0 along the edge
+	Epoch   uint16  `json:"epoch,omitempty"` // monotonic control-session epoch for cumulative UDP sync
 }
 
 type TopologySyncPayload struct {

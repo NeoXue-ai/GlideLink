@@ -39,7 +39,9 @@ Zero-dependency, symmetric peer-to-peer mouse & keyboard sharing, synchronized 6
   * macOS 启用后台光标隐藏与立即解耦，并内置三层自愈光标锁（拦截远程态多指触控板手势，防止三指平移翻页意外解锁本机光标）。
   * Windows 采用隐形顶层无光标锚点窗口（`WS_EX_LAYERED` + `WM_SETCURSOR`），既完全隐藏本机光标，又完整保留外接鼠标与笔记本 Precision Touchpad 原生手感。
 * **针对 Wi-Fi 深度优化，告别卡顿与回弹**：
-  * 采用 **0ms 瞬时起步 + 125Hz 合并节流** 发送引擎（空闲 0% CPU 唤醒，点击/滚轮/按键零延迟冲刷）+ 接收端内存虚拟光标追踪，彻底消除高回报率鼠标在 Wi-Fi 下的排队卡顿与橡皮筋回弹。
+  * **加密 UDP 极速鼠标通道（AES-256-GCM）**：复用 mTLS 1.3 握手导出密钥建立独立加密 UDP 通道（端口 `41893`），以累积位移序号传输，彻底消除 Wi-Fi 偶发丢包时的 TCP 队头阻塞与漂移；点击前自动幂等同步光标位置，防火墙受限时无缝降级 TCP。
+  * **250Hz（4ms）低延迟节拍 + QoS 语音级优先标记**：空闲 0% CPU 唤醒，首像素 0ms 瞬发，套接字标记 `DSCP EF` 与 macOS `SO_NET_SERVICE_TYPE_VO`，并配合接收端内存虚拟光标消除橡皮筋回弹。
+  * **多网卡自动择优**：同时存在 Wi-Fi 与网线 / 雷电直连时自动并行测速并切换至最低延迟链路，控制面板实时显示 `UDP 极速 · X.Xms`。
   * 自动按两台屏幕分辨率做 HiDPI 比例换算，并支持跨系统智能映射 `Cmd ↔ Ctrl`。
   * 紧急脱离控制热键：`Ctrl + Alt/Option + Shift + Esc`。
 

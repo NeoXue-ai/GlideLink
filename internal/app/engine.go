@@ -34,6 +34,8 @@ type PeerView struct {
 	Trusted     bool          `json:"trusted"`
 	Connected   bool          `json:"connected"`
 	Discovered  bool          `json:"discovered"`
+	UDPActive   bool          `json:"udpActive"`
+	LatencyMs   float64       `json:"latencyMs,omitempty"`
 	LinkedEdge  identity.Edge `json:"linkedEdge,omitempty"`
 }
 
@@ -103,8 +105,25 @@ type Engine struct {
 	pendingDX   float64
 	pendingDY   float64
 	hasPendingM bool
+	moveEpoch   uint16
+	moveSeq     uint32
+	cumX        int32
+	cumY        int32
 	inputWake   chan struct{}
 	inputEvents chan outboundInput
+
+	// receiver-side idempotent cumulative cursor sync (shared by UDP fast-path & TCP pre-click sync)
+	recvMoveMu  sync.Mutex
+	recvActive  bool
+	recvPeer    string
+	recvEpoch   uint16
+	recvMoveSeq uint32
+	recvCumX    int32
+	recvCumY    int32
+
+	// multi-NIC link upgrade probe throttling
+	probeMu       sync.Mutex
+	lastLinkProbe map[string]time.Time
 
 	// dual-screen edge drag FX sync state (30Hz throttle for continuous cursor tracking, immediate on phase change)
 	fxMu        sync.Mutex
@@ -142,6 +161,7 @@ func New(cfg Config) (*Engine, error) {
 		broadcastCh:   make(chan struct{}, 1),
 		offers:        make(map[string]protocol.TransferOfferPayload),
 		remoteHeldKey: make(map[uint16]bool),
+		lastLinkProbe: make(map[string]time.Time),
 		scaleX:        1.0,
 		scaleY:        1.0,
 		inputWake:     make(chan struct{}, 1),
@@ -161,6 +181,8 @@ func New(cfg Config) (*Engine, error) {
 		OnPeerConnected:    e.onPeerConnected,
 		OnPeerDisconnected: e.onPeerDisconnected,
 		OnFrame:            e.onFrame,
+		OnUDPMouseSync:     e.applyRemoteMouseSync,
+		OnSessionStats:     func(ps *transport.PeerSession) { e.broadcastState() },
 		OnPairPrompt:       e.onPairPrompt,
 		OnDataStream:       e.onDataStream,
 	})
@@ -387,6 +409,8 @@ func (e *Engine) Snapshot() StateSnapshot {
 		pv.IP = s.RemoteIP
 		pv.Name = s.Name
 		pv.OS = s.OS
+		pv.UDPActive = s.UDPActive()
+		pv.LatencyMs = s.LatencyMs()
 	}
 	for edge, pid := range settings.EdgeLinks {
 		if pv, ok := peerMap[pid]; ok {
@@ -688,15 +712,60 @@ func (e *Engine) onPeersDiscovered(peers []discovery.PeerInfo) {
 	for _, p := range peers {
 		if e.store.IsTrusted(p.DeviceID, p.CertSHA256) {
 			e.store.UpdatePeerEndpoint(p.DeviceID, p.Name, p.OS, p.IP, p.ControlPort, p.DataPort)
-			// Deterministic dial tie-breaker: larger DeviceID initiates TLS link
+			// Deterministic dial tie-breaker: larger DeviceID initiates TLS link & races multi-NICs
 			if e.store.DeviceID() > p.DeviceID {
-				go func(peer discovery.PeerInfo) {
-					_ = e.transport.ConnectTrusted(e.ctx, peer.DeviceID, peer.IP, peer.ControlPort)
-				}(p)
+				go e.connectOrUpgradePeer(p)
 			}
 		}
 	}
 	e.broadcastState()
+}
+
+func (e *Engine) connectOrUpgradePeer(peer discovery.PeerInfo) {
+	ips := peer.IPs
+	if len(ips) == 0 && peer.IP != "" {
+		ips = []string{peer.IP}
+	}
+	if len(ips) == 0 || peer.ControlPort <= 0 {
+		return
+	}
+
+	sess, connected := e.transport.Session(peer.DeviceID)
+	if !connected {
+		targetIP := peer.IP
+		if len(ips) > 1 {
+			if bestIP, rtt, ok := discovery.PickFastestIP(e.ctx, ips, peer.ControlPort); ok {
+				targetIP = bestIP
+				log.Printf("[net] selected fastest link for %s: %s (rtt=%.2fms)", peer.Name, bestIP, float64(rtt.Microseconds())/1000.0)
+			}
+		}
+		_ = e.transport.ConnectTrusted(e.ctx, peer.DeviceID, targetIP, peer.ControlPort)
+		return
+	}
+
+	// Already connected: if multiple NICs exist (e.g. Ethernet or Thunderbolt plugged in alongside Wi-Fi),
+	// probe periodically and seamlessly upgrade if a wired link is significantly faster!
+	if len(ips) <= 1 {
+		return
+	}
+	e.probeMu.Lock()
+	if time.Since(e.lastLinkProbe[peer.DeviceID]) < 10*time.Second {
+		e.probeMu.Unlock()
+		return
+	}
+	e.lastLinkProbe[peer.DeviceID] = time.Now()
+	e.probeMu.Unlock()
+
+	bestIP, bestRTT, ok := discovery.PickFastestIP(e.ctx, ips, peer.ControlPort)
+	if !ok || bestIP == sess.RemoteIP {
+		return
+	}
+	bestMs := float64(bestRTT.Microseconds()) / 1000.0
+	curMs := sess.LatencyMs()
+	if bestMs < 1.5 && (curMs == 0 || curMs > bestMs+2.0) {
+		log.Printf("[net] upgrading %s to faster link %s (%.2fms vs %.2fms)", peer.Name, bestIP, bestMs, curMs)
+		_ = e.transport.ConnectTrusted(e.ctx, peer.DeviceID, bestIP, peer.ControlPort)
+	}
 }
 
 func (e *Engine) reconnectLoop(ctx context.Context) {
@@ -745,6 +814,7 @@ func (e *Engine) onPeerDisconnected(deviceID string) {
 		e.driver.SetRemoteCapture(false)
 	}
 	if e.topo.Snapshot().Mode == topology.ModeLocal {
+		e.resetRecvMouseSync("", 0, false)
 		e.driver.SetControlledByRemote(false)
 		e.releaseAllModifiersLocal()
 	}
@@ -795,14 +865,49 @@ func (e *Engine) handleLocalEdgeHit(edge identity.Edge, normPos float32) {
 	if !e.topo.EnterRemote(peerID, edge) {
 		return
 	}
-	log.Printf("[edge] local cursor crossed %s edge (pos=%.2f) -> controlling %s", edge, normPos, ps.Name)
+	log.Printf("[edge] local cursor crossed %s edge (pos=%.2f) -> controlling %s (udp=%v)", edge, normPos, ps.Name, ps.UDPActive())
 	e.updateCaptureScale(ps)
-	e.clearPendingInput()
+	epoch := e.beginRemoteMoveEpoch()
 	e.driver.SetRemoteCapture(true)
 	_ = ps.SendJSON(protocol.MsgEnterScreen, protocol.ScreenTransitionPayload{
 		Edge:    string(edge.Opposite()),
 		NormPos: normPos,
+		Epoch:   epoch,
 	})
+}
+
+func (e *Engine) beginRemoteMoveEpoch() uint16 {
+	e.inputMu.Lock()
+	e.moveEpoch++
+	if e.moveEpoch == 0 {
+		e.moveEpoch = 1
+	}
+	ep := e.moveEpoch
+	e.moveSeq = 0
+	e.cumX = 0
+	e.cumY = 0
+	e.pendingDX = 0
+	e.pendingDY = 0
+	e.hasPendingM = false
+	e.inputMu.Unlock()
+	for {
+		select {
+		case <-e.inputEvents:
+		default:
+			return ep
+		}
+	}
+}
+
+func (e *Engine) resetRecvMouseSync(peerID string, epoch uint16, active bool) {
+	e.recvMoveMu.Lock()
+	e.recvActive = active
+	e.recvPeer = peerID
+	e.recvEpoch = epoch
+	e.recvMoveSeq = 0
+	e.recvCumX = 0
+	e.recvCumY = 0
+	e.recvMoveMu.Unlock()
 }
 
 func (e *Engine) updateCaptureScale(ps *transport.PeerSession) {
@@ -846,7 +951,17 @@ func (e *Engine) clearPendingInput() {
 }
 
 func (e *Engine) inputSenderLoop(ctx context.Context) {
-	flushMove := func() {
+	currentPace := func() time.Duration {
+		snap := e.topo.Snapshot()
+		if snap.Mode == topology.ModeControllingRemote {
+			if ps, ok := e.transport.Session(snap.ActivePeer); ok && ps.UDPActive() {
+				return 4 * time.Millisecond // 250Hz ultra-smooth encrypted UDP fast-path
+			}
+		}
+		return 8 * time.Millisecond // 125Hz TCP fallback
+	}
+
+	flushMove := func(syncTCPForEvent bool) {
 		snap := e.topo.Snapshot()
 		if snap.Mode != topology.ModeControllingRemote {
 			e.inputMu.Lock()
@@ -862,17 +977,37 @@ func (e *Engine) inputSenderLoop(ctx context.Context) {
 		}
 
 		e.inputMu.Lock()
-		if !e.hasPendingM {
-			e.inputMu.Unlock()
-			return
-		}
+		hadMove := e.hasPendingM
 		dx := int32(e.pendingDX)
 		dy := int32(e.pendingDY)
-		// Preserve fractional sub-pixel remainder for buttery smooth HiDPI scaling
-		e.pendingDX -= float64(dx)
-		e.pendingDY -= float64(dy)
-		e.hasPendingM = false
+		if hadMove {
+			// Preserve fractional sub-pixel remainder for buttery smooth HiDPI scaling
+			e.pendingDX -= float64(dx)
+			e.pendingDY -= float64(dy)
+			e.hasPendingM = false
+		}
+		if dx != 0 || dy != 0 {
+			e.cumX += dx
+			e.cumY += dy
+			e.moveSeq++
+		}
+		epoch := e.moveEpoch
+		seq := e.moveSeq
+		cx := e.cumX
+		cy := e.cumY
 		e.inputMu.Unlock()
+
+		if ps.UDPActive() {
+			if dx != 0 || dy != 0 {
+				_ = ps.SendUDPMouseSync(epoch, seq, cx, cy)
+			}
+			// Before clicks/wheels/keys, send an idempotent TCP MsgMouseSync so the cursor is
+			// guaranteed to be at the exact pixel before the button event fires (zero double-counting!)
+			if syncTCPForEvent && seq > 0 {
+				_ = ps.SendFrame(protocol.MsgMouseSync, protocol.EncodeMouseSync(epoch, seq, cx, cy))
+			}
+			return
+		}
 
 		if dx == 0 && dy == 0 {
 			return
@@ -896,13 +1031,12 @@ func (e *Engine) inputSenderLoop(ctx context.Context) {
 		}
 	}
 
-	// Hybrid 0ms-start + 125Hz (8ms) coalescing pacer:
+	// Hybrid 0ms-start + adaptive 250Hz(UDP)/125Hz(TCP) coalescing pacer:
 	// - Idle CPU: 0 wakeups/sec (sleeps on e.inputWake)
 	// - First pixel of movement: sent immediately (0ms lag)
-	// - Sustained movement: coalesced at 125Hz so Wi-Fi never floods with 1000 tiny TCP frames/sec
-	// - Clicks/keys/wheels: flush pending move immediately for zero click lag
-	const movePace = 8 * time.Millisecond
-	paceTimer := time.NewTimer(movePace)
+	// - Sustained movement: coalesced at 250Hz over encrypted UDP (zero TCP HoL blocking!)
+	// - Clicks/keys/wheels: flush & idempotently sync cursor immediately for zero click lag
+	paceTimer := time.NewTimer(8 * time.Millisecond)
 	if !paceTimer.Stop() {
 		select {
 		case <-paceTimer.C:
@@ -919,6 +1053,7 @@ func (e *Engine) inputSenderLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-e.inputWake:
+			movePace := currentPace()
 			elapsed := time.Since(lastMoveSend)
 			if elapsed >= movePace {
 				if paceArmed {
@@ -930,7 +1065,7 @@ func (e *Engine) inputSenderLoop(ctx context.Context) {
 					}
 					paceArmed = false
 				}
-				flushMove()
+				flushMove(false)
 				lastMoveSend = time.Now()
 			} else if !paceArmed {
 				paceTimer.Reset(movePace - elapsed)
@@ -938,7 +1073,7 @@ func (e *Engine) inputSenderLoop(ctx context.Context) {
 			}
 		case <-paceTimer.C:
 			paceArmed = false
-			flushMove()
+			flushMove(false)
 			lastMoveSend = time.Now()
 		case ev := <-e.inputEvents:
 			if paceArmed {
@@ -950,7 +1085,7 @@ func (e *Engine) inputSenderLoop(ctx context.Context) {
 				}
 				paceArmed = false
 			}
-			flushMove()
+			flushMove(ev.msgType == protocol.MsgMouseButton || ev.msgType == protocol.MsgMouseWheel)
 			lastMoveSend = time.Now()
 			snap := e.topo.Snapshot()
 			if snap.Mode != topology.ModeControllingRemote {
@@ -1157,6 +1292,7 @@ func (e *Engine) handleLocalPhysicalActivity() {
 	}
 	log.Printf("[edge] physical activity detected locally -> reclaiming control from %s", snap.ActivePeer)
 	_, prevPeer, _ := e.topo.ReleaseToLocal()
+	e.resetRecvMouseSync("", 0, false)
 	e.driver.SetControlledByRemote(false)
 	e.releaseAllModifiersLocal()
 	if prevPeer != "" {
@@ -1295,6 +1431,7 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 		}
 		entryEdge := identity.Edge(msg.Edge)
 		log.Printf("[edge] remote %s entered our %s edge (pos=%.2f)", ps.Name, entryEdge, msg.NormPos)
+		e.resetRecvMouseSync(ps.DeviceID, msg.Epoch, true)
 		e.topo.AcceptRemoteControl(ps.DeviceID, entryEdge)
 		e.driver.SetControlledByRemote(true)
 		nx, ny := edgeEntryNormalized(entryEdge, msg.NormPos)
@@ -1305,6 +1442,7 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 		_ = protocol.DecodeJSON(frame.Payload, &msg)
 		prevMode, prevPeer, prevEdge := e.topo.ReleaseToLocal()
 		e.clearPendingInput()
+		e.resetRecvMouseSync("", 0, false)
 		e.driver.SetRemoteCapture(false)
 		e.driver.SetControlledByRemote(false)
 		e.releaseAllModifiersLocal()
@@ -1318,6 +1456,7 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 		log.Printf("[edge] %s reclaimed local control", ps.Name)
 		prevMode, prevPeer, _ := e.topo.ReleaseToLocal()
 		e.clearPendingInput()
+		e.resetRecvMouseSync("", 0, false)
 		if prevMode == topology.ModeControllingRemote && prevPeer == ps.DeviceID {
 			e.driver.SetRemoteCapture(false)
 		}
@@ -1330,17 +1469,12 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 		if err != nil {
 			return
 		}
-		hitEdge, normPos := e.driver.InjectMouseMoveRel(dx, dy)
-		if hitEdge != "" && e.store.Settings().EdgeLinks[hitEdge] == ps.DeviceID {
-			// Cursor glided back across the return edge -> hand control back to sender!
-			log.Printf("[edge] injected cursor hit return %s edge -> handing back to %s", hitEdge, ps.Name)
-			e.topo.ReleaseToLocal()
-			e.driver.SetControlledByRemote(false)
-			e.releaseAllModifiersLocal()
-			_ = ps.SendJSON(protocol.MsgLeaveScreen, protocol.ScreenTransitionPayload{
-				Edge:    string(hitEdge),
-				NormPos: normPos,
-			})
+		e.injectRemoteDelta(ps, int32(dx), int32(dy))
+
+	case protocol.MsgMouseSync:
+		epoch, moveSeq, cumX, cumY, err := protocol.DecodeMouseSync(frame.Payload)
+		if err == nil {
+			e.applyRemoteMouseSync(ps, epoch, moveSeq, cumX, cumY)
 		}
 
 	case protocol.MsgMouseButton:
@@ -1576,6 +1710,61 @@ func (e *Engine) onDataStream(peer identity.TrustedPeer, conn *tls.Conn) {
 			CursorNormX: nx,
 			CursorNormY: ny,
 		})
+	}
+}
+
+func (e *Engine) applyRemoteMouseSync(ps *transport.PeerSession, epoch uint16, moveSeq uint32, cumX, cumY int32) {
+	snap := e.topo.Snapshot()
+	if snap.Mode != topology.ModeControlledByRemote || snap.ActivePeer != ps.DeviceID {
+		return
+	}
+	e.recvMoveMu.Lock()
+	if !e.recvActive || e.recvPeer != ps.DeviceID || e.recvEpoch != epoch || moveSeq <= e.recvMoveSeq {
+		e.recvMoveMu.Unlock()
+		return
+	}
+	dx := cumX - e.recvCumX
+	dy := cumY - e.recvCumY
+	e.recvMoveSeq = moveSeq
+	e.recvCumX = cumX
+	e.recvCumY = cumY
+	e.recvMoveMu.Unlock()
+
+	if dx == 0 && dy == 0 {
+		return
+	}
+	e.injectRemoteDelta(ps, dx, dy)
+}
+
+func (e *Engine) injectRemoteDelta(ps *transport.PeerSession, dx, dy int32) {
+	for dx != 0 || dy != 0 {
+		sx := dx
+		if sx > 32000 {
+			sx = 32000
+		} else if sx < -32000 {
+			sx = -32000
+		}
+		sy := dy
+		if sy > 32000 {
+			sy = 32000
+		} else if sy < -32000 {
+			sy = -32000
+		}
+		dx -= sx
+		dy -= sy
+		hitEdge, normPos := e.driver.InjectMouseMoveRel(int16(sx), int16(sy))
+		if hitEdge != "" && e.store.Settings().EdgeLinks[hitEdge] == ps.DeviceID {
+			log.Printf("[edge] injected cursor hit return %s edge -> handing back to %s", hitEdge, ps.Name)
+			e.resetRecvMouseSync("", 0, false)
+			e.topo.ReleaseToLocal()
+			e.driver.SetControlledByRemote(false)
+			e.releaseAllModifiersLocal()
+			_ = ps.SendJSON(protocol.MsgLeaveScreen, protocol.ScreenTransitionPayload{
+				Edge:    string(hitEdge),
+				NormPos: normPos,
+			})
+			return
+		}
 	}
 }
 

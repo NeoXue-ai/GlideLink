@@ -2,14 +2,17 @@ package transport
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NeoXue-ai/GlideLink/internal/identity"
@@ -43,13 +46,29 @@ type PeerSession struct {
 	RemoteIP    string
 	DataPort    int
 	ControlPort int
+	UDPPort     int
 	ScreenW     int
 	ScreenH     int
 
+	mgr     *Manager
 	conn    *tls.Conn
 	writeMu sync.Mutex
 	closed  chan struct{}
 	once    sync.Once
+
+	// Encrypted low-latency UDP fast-path state (derived from mTLS 1.3 handshake)
+	udpTag          [8]byte
+	udpAEAD         cipher.AEAD
+	udpSendDir      byte
+	udpRecvDir      byte
+	udpSendSeq      atomic.Uint64
+	udpLastMoveSeq  atomic.Uint64
+	udpRemoteMu     sync.RWMutex
+	udpRemoteAddr   *net.UDPAddr
+	udpActive       atomic.Bool
+	udpRTTMicros    atomic.Int64
+	lastUDPPongNano atomic.Int64
+	tcpRTTMicros    atomic.Int64
 }
 
 // SendFrame writes a raw protocol frame safely over the control/input connection.
@@ -81,27 +100,32 @@ type DataStreamHandler func(peer identity.TrustedPeer, conn *tls.Conn)
 
 // Callbacks delivers transport lifecycle and protocol events to the application orchestrator.
 type Callbacks struct {
-	ScreenSize        func() (int, int)
-	OnPeerConnected   func(ps *PeerSession)
+	ScreenSize         func() (int, int)
+	OnPeerConnected    func(ps *PeerSession)
 	OnPeerDisconnected func(deviceID string)
-	OnFrame           func(ps *PeerSession, frame protocol.Frame)
-	OnPairPrompt      func(req *IncomingPairRequest) // nil when cleared
-	OnDataStream      DataStreamHandler
+	OnFrame            func(ps *PeerSession, frame protocol.Frame)
+	OnUDPMouseSync     func(ps *PeerSession, epoch uint16, moveSeq uint32, cumX, cumY int32)
+	OnSessionStats     func(ps *PeerSession)
+	OnPairPrompt       func(req *IncomingPairRequest) // nil when cleared
+	OnDataStream       DataStreamHandler
 }
 
-// Manager runs the dual-channel TLS 1.3 listeners and manages symmetric peer sessions.
+// Manager runs the dual-channel TLS 1.3 listeners + encrypted UDP fast-path and manages symmetric peer sessions.
 type Manager struct {
 	store       *identity.Store
 	cb          Callbacks
 	controlPort int
 	dataPort    int
+	udpPort     int
 
-	ctrlLn net.Listener
-	dataLn net.Listener
+	ctrlLn  net.Listener
+	dataLn  net.Listener
+	udpConn *net.UDPConn
 
-	mu       sync.RWMutex
-	sessions map[string]*PeerSession
-	dialing  map[string]bool
+	mu          sync.RWMutex
+	sessions    map[string]*PeerSession
+	udpSessions map[[8]byte]*PeerSession
+	dialing     map[string]bool
 
 	pairMu        sync.Mutex
 	pendingPair   *IncomingPairRequest
@@ -111,18 +135,25 @@ type Manager struct {
 // NewManager constructs a transport manager bound to store.
 // Passing 0 for controlPort/dataPort binds ephemeral ports (useful in tests).
 func NewManager(store *identity.Store, controlPort, dataPort int, cb Callbacks) *Manager {
+	udpPort := 0
+	if controlPort != 0 {
+		udpPort = DefaultUDPPort
+	}
 	return &Manager{
 		store:       store,
 		cb:          cb,
 		controlPort: controlPort,
 		dataPort:    dataPort,
+		udpPort:     udpPort,
 		sessions:    make(map[string]*PeerSession),
+		udpSessions: make(map[[8]byte]*PeerSession),
 		dialing:     make(map[string]bool),
 	}
 }
 
 func (m *Manager) ControlPort() int { return m.controlPort }
 func (m *Manager) DataPort() int    { return m.dataPort }
+func (m *Manager) UDPPort() int     { return m.udpPort }
 
 // Start listens on both the control/input port and the bulk data port until ctx cancels.
 func (m *Manager) Start(ctx context.Context) error {
@@ -143,6 +174,20 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.dataPort = rawData.Addr().(*net.TCPAddr).Port
 	m.dataLn = tls.NewListener(rawData, tlsCfg)
 
+	// Bind low-latency encrypted UDP mouse fast-path socket (best-effort; falls back to TCP if unavailable)
+	udpConn, uerr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: m.udpPort})
+	if uerr != nil && m.udpPort != 0 {
+		udpConn, uerr = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	}
+	if uerr == nil && udpConn != nil {
+		m.udpConn = udpConn
+		m.udpPort = udpConn.LocalAddr().(*net.UDPAddr).Port
+		_ = udpConn.SetReadBuffer(262144)
+		_ = udpConn.SetWriteBuffer(262144)
+		applyLowLatencyQoS(udpConn)
+		go m.udpReadLoop(ctx)
+	}
+
 	go m.acceptControlLoop(ctx)
 	go m.acceptDataLoop(ctx)
 
@@ -150,11 +195,15 @@ func (m *Manager) Start(ctx context.Context) error {
 		<-ctx.Done()
 		_ = m.ctrlLn.Close()
 		_ = m.dataLn.Close()
+		if m.udpConn != nil {
+			_ = m.udpConn.Close()
+		}
 		m.mu.Lock()
 		for _, s := range m.sessions {
 			s.Close()
 		}
 		m.sessions = make(map[string]*PeerSession)
+		m.udpSessions = make(map[[8]byte]*PeerSession)
 		m.mu.Unlock()
 	}()
 	return nil
@@ -222,11 +271,13 @@ func (m *Manager) DisconnectPeer(deviceID string) {
 }
 
 // ConnectTrusted establishes a symmetric TLS 1.3 control/input link to an already-trusted peer.
+// If already connected on the same IP, returns nil immediately; if connected on a slower IP and
+// upgrading to a faster NIC (e.g. Ethernet/Thunderbolt), seamlessly swaps the session!
 func (m *Manager) ConnectTrusted(ctx context.Context, peerID, ip string, controlPort int) error {
 	if peerID == "" || ip == "" || controlPort <= 0 {
 		return errors.New("invalid peer endpoint")
 	}
-	if _, ok := m.Session(peerID); ok {
+	if cur, ok := m.Session(peerID); ok && cur.RemoteIP == ip {
 		return nil
 	}
 	trusted, ok := m.store.GetTrustedPeer(peerID)
@@ -432,6 +483,9 @@ func (m *Manager) dialTLS(ctx context.Context, ip string, port int, lowLatency b
 		_ = tc.SetNoDelay(lowLatency)
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(5 * time.Second)
+		if lowLatency {
+			applyLowLatencyQoS(tc)
+		}
 	}
 	tlsConn := tls.Client(raw, m.store.ClientTLSConfig())
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
@@ -465,6 +519,7 @@ func (m *Manager) handleIncomingControl(ctx context.Context, conn *tls.Conn) {
 	if tc, ok := conn.NetConn().(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
+		applyLowLatencyQoS(tc)
 	}
 	if err := conn.HandshakeContext(ctx); err != nil {
 		_ = conn.Close()
@@ -661,18 +716,27 @@ func (m *Manager) registerSession(conn *tls.Conn, h protocol.HelloPayload, fp, i
 		RemoteIP:    ip,
 		DataPort:    h.DataPort,
 		ControlPort: h.ControlPort,
+		UDPPort:     h.UDPPort,
 		ScreenW:     h.ScreenW,
 		ScreenH:     h.ScreenH,
+		mgr:         m,
 		conn:        conn,
 		closed:      make(chan struct{}),
 	}
+	m.initUDPFastPath(ps, conn, ip, h.UDPPort)
 	m.store.UpdatePeerEndpoint(h.DeviceID, h.Name, h.OS, ip, h.ControlPort, h.DataPort)
 
 	m.mu.Lock()
 	if old, exists := m.sessions[h.DeviceID]; exists {
+		if old.udpAEAD != nil {
+			delete(m.udpSessions, old.udpTag)
+		}
 		old.Close()
 	}
 	m.sessions[h.DeviceID] = ps
+	if ps.udpAEAD != nil {
+		m.udpSessions[ps.udpTag] = ps
+	}
 	m.mu.Unlock()
 
 	if m.cb.OnPeerConnected != nil {
@@ -685,6 +749,9 @@ func (m *Manager) runSession(ctx context.Context, ps *PeerSession) {
 	defer func() {
 		ps.Close()
 		m.mu.Lock()
+		if ps.udpAEAD != nil && m.udpSessions[ps.udpTag] == ps {
+			delete(m.udpSessions, ps.udpTag)
+		}
 		isCurrent := m.sessions[ps.DeviceID] == ps
 		if isCurrent {
 			delete(m.sessions, ps.DeviceID)
@@ -695,8 +762,32 @@ func (m *Manager) runSession(ctx context.Context, ps *PeerSession) {
 		}
 	}()
 
-	// Heartbeat goroutine
+	// Kick off immediate UDP fast-path discovery probe (plus quick retry after 250ms for Wi-Fi ARP warmup)
+	if ps.udpAEAD != nil {
+		_ = ps.sendUDPPing()
+		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ps.closed:
+				return
+			case <-time.After(250 * time.Millisecond):
+				if !ps.udpActive.Load() {
+					_ = ps.sendUDPPing()
+				}
+			}
+		}()
+	}
+
+	// Heartbeat & live RTT measurement goroutine (TCP + UDP fast-path keepalive)
 	go func() {
+		sendTCPPing := func() error {
+			var ts [8]byte
+			binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
+			return ps.SendFrame(protocol.MsgPing, ts[:])
+		}
+		_ = sendTCPPing()
+
 		ticker := time.NewTicker(pingInterval)
 		defer ticker.Stop()
 		for {
@@ -706,9 +797,21 @@ func (m *Manager) runSession(ctx context.Context, ps *PeerSession) {
 			case <-ps.closed:
 				return
 			case <-ticker.C:
-				if err := ps.SendFrame(protocol.MsgPing, nil); err != nil {
+				if err := sendTCPPing(); err != nil {
 					ps.Close()
 					return
+				}
+				if ps.udpAEAD != nil {
+					_ = ps.sendUDPPing()
+					if ps.udpActive.Load() {
+						lastPong := ps.lastUDPPongNano.Load()
+						if lastPong > 0 && time.Since(time.Unix(0, lastPong)) > 8*time.Second {
+							ps.udpActive.Store(false)
+							if m.cb.OnSessionStats != nil {
+								m.cb.OnSessionStats(ps)
+							}
+						}
+					}
 				}
 			}
 		}
@@ -721,10 +824,22 @@ func (m *Manager) runSession(ctx context.Context, ps *PeerSession) {
 			return
 		}
 		if frame.Type == protocol.MsgPing {
-			_ = ps.SendFrame(protocol.MsgPong, nil)
+			_ = ps.SendFrame(protocol.MsgPong, frame.Payload)
 			continue
 		}
 		if frame.Type == protocol.MsgPong {
+			if len(frame.Payload) == 8 {
+				sentNano := int64(binary.BigEndian.Uint64(frame.Payload))
+				rttUs := (time.Now().UnixNano() - sentNano) / 1000
+				if rttUs > 0 && rttUs < 5_000_000 {
+					prev := ps.tcpRTTMicros.Load()
+					if prev <= 0 {
+						ps.tcpRTTMicros.Store(rttUs)
+					} else {
+						ps.tcpRTTMicros.Store((prev*7 + rttUs*3) / 10)
+					}
+				}
+			}
 			continue
 		}
 		if m.cb.OnFrame != nil {
@@ -749,5 +864,6 @@ func (m *Manager) buildHello() protocol.HelloPayload {
 		ScreenH:     h,
 		ControlPort: m.controlPort,
 		DataPort:    m.dataPort,
+		UDPPort:     m.udpPort,
 	}
 }

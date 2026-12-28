@@ -26,6 +26,7 @@ func TestPairingAndDualChannelTransport(t *testing.T) {
 
 	pinCh := make(chan string, 1)
 	mouseCh := make(chan [2]int16, 1)
+	udpMoveCh := make(chan [3]int32, 4)
 	dataCh := make(chan string, 1)
 	connectedB := make(chan string, 1)
 
@@ -49,6 +50,9 @@ func TestPairingAndDualChannelTransport(t *testing.T) {
 					mouseCh <- [2]int16{dx, dy}
 				}
 			}
+		},
+		OnUDPMouseSync: func(ps *PeerSession, epoch uint16, moveSeq uint32, cumX, cumY int32) {
+			udpMoveCh <- [3]int32{int32(epoch), cumX, cumY}
 		},
 		OnDataStream: func(peer identity.TrustedPeer, conn *tls.Conn) {
 			defer conn.Close()
@@ -117,6 +121,26 @@ func TestPairingAndDualChannelTransport(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for mouse delta on B")
+	}
+
+	// Verify encrypted UDP fast-path activates and delivers cumulative mouse moves
+	deadline := time.Now().Add(2 * time.Second)
+	for !sessA.UDPActive() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !sessA.UDPActive() {
+		t.Fatal("expected UDP fast-path to become active")
+	}
+	if err := sessA.SendUDPMouseSync(7, 1, 123, -45); err != nil {
+		t.Fatalf("SendUDPMouseSync: %v", err)
+	}
+	select {
+	case um := <-udpMoveCh:
+		if um[0] != 7 || um[1] != 123 || um[2] != -45 {
+			t.Fatalf("unexpected udp mouse sync: %v", um)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for encrypted UDP mouse sync on B")
 	}
 
 	// Stream payload on Channel 2 (bulk data)

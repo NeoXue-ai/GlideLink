@@ -454,10 +454,10 @@ func (d *Driver) CheckPermissions() platform.PermissionStatus {
 }
 
 func (d *Driver) RequestPermissions() {
-	// One-click elevated Windows Firewall rule helper for LAN discovery + dual TLS ports (all profiles)
+	// One-click elevated Windows Firewall rule helper for LAN discovery + dual TLS + UDP fast-path ports (all profiles)
 	args := `/c netsh advfirewall firewall delete rule name="GlideLink-LAN-UDP" >nul 2>&1 & ` +
 		`netsh advfirewall firewall delete rule name="GlideLink-LAN-TCP" >nul 2>&1 & ` +
-		`netsh advfirewall firewall add rule name="GlideLink-LAN-UDP" dir=in action=allow protocol=UDP localport=41890 profile=private,domain,public & ` +
+		`netsh advfirewall firewall add rule name="GlideLink-LAN-UDP" dir=in action=allow protocol=UDP localport=41890,41893 profile=private,domain,public & ` +
 		`netsh advfirewall firewall add rule name="GlideLink-LAN-TCP" dir=in action=allow protocol=TCP localport=41891-41892 profile=private,domain,public`
 	procShellExecuteW.Call(
 		0,

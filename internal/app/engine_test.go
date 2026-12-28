@@ -60,19 +60,35 @@ func TestFullDualPeerEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("SubmitOutgoingPIN: %v", err)
 	}
 
-	// Wait for automatic TLS 1.3 connection + reciprocal topology sync (A right -> B left)
+	// Wait for automatic TLS 1.3 connection + UDP fast-path + reciprocal topology sync (A right -> B left)
 	waitFor(t, 3*time.Second, func() bool {
-		_, okA := engA.Transport().Session(engB.Store().DeviceID())
-		_, okB := engB.Transport().Session(engA.Store().DeviceID())
-		return okA && okB && engB.Store().Settings().EdgeLinks[identity.EdgeLeft] == engA.Store().DeviceID()
-	}, "mutual TLS connect & reciprocal topology sync")
+		sA, okA := engA.Transport().Session(engB.Store().DeviceID())
+		sB, okB := engB.Transport().Session(engA.Store().DeviceID())
+		return okA && okB && sA.UDPActive() && sB.UDPActive() &&
+			engB.Store().Settings().EdgeLinks[identity.EdgeLeft] == engA.Store().DeviceID()
+	}, "mutual TLS + encrypted UDP fast-path & reciprocal topology sync")
 
-	// 2. Mouse glide from A's right edge -> B's left edge + keyboard forwarding
+	// 2. Mouse glide from A's right edge -> B's left edge + UDP mouse move + idempotent click sync + keyboard
 	drvA.Callbacks.OnEdgeHit(identity.EdgeRight, 0.5)
 	waitFor(t, 2*time.Second, func() bool {
 		return engA.Snapshot().Topology.Mode == topology.ModeControllingRemote &&
 			engB.Snapshot().Topology.Mode == topology.ModeControlledByRemote
 	}, "remote screen entry")
+
+	_, _, startX, startY, _, _, _ := drvB.Snapshot()
+	// drvA (1920x1080) -> drvB (2560x1440) scales by 4/3: (42, -18) -> (+56, -24)
+	drvA.Callbacks.OnCapturedMouseRel(42, -18)
+	drvA.Callbacks.OnCapturedMouseButton(protocol.MouseLeft, true)
+	drvA.Callbacks.OnCapturedMouseButton(protocol.MouseLeft, false)
+	waitFor(t, 2*time.Second, func() bool {
+		_, _, curX, curY, _, _, _ := drvB.Snapshot()
+		return curX == startX+56 && curY == startY-24
+	}, "encrypted UDP mouse move + idempotent TCP pre-click sync")
+	// Confirm neither UDP nor TCP pre-click sync double-counted the move
+	time.Sleep(50 * time.Millisecond)
+	if _, _, curX, curY, _, _, _ := drvB.Snapshot(); curX != startX+56 || curY != startY-24 {
+		t.Fatalf("unexpected double-counted cursor delta: got (%.0f, %.0f) want (%.0f, %.0f)", curX, curY, startX+56, startY-24)
+	}
 
 	drvA.Callbacks.OnCapturedKey(protocol.HIDC, true, protocol.ModMeta)
 	waitFor(t, 2*time.Second, func() bool {
