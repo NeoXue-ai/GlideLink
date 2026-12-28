@@ -12,14 +12,52 @@ static const int64_t GL_MAGIC_TAG = 0x474C4944; // 'GLID'
 typedef int CGSConnectionID;
 typedef CGSConnectionID (*CGSDefaultConnectionFn)(void);
 typedef CGError (*CGSSetConnectionPropertyFn)(CGSConnectionID, CGSConnectionID, CFStringRef, CFTypeRef);
+typedef int32_t (*CGCursorIsVisibleFn)(void);
+
+static CGSDefaultConnectionFn gCGSDefaultConn = NULL;
+static CGSSetConnectionPropertyFn gCGSSetProp = NULL;
+static CGCursorIsVisibleFn gCGCursorIsVisible = NULL;
+
+static void resolveCGSSymbols(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gCGSDefaultConn = (CGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
+        gCGSSetProp = (CGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
+        gCGCursorIsVisible = (CGCursorIsVisibleFn)dlsym(RTLD_DEFAULT, "CGCursorIsVisible");
+    });
+}
 
 static void enableBackgroundCursorHiding(void) {
-    CGSDefaultConnectionFn defConn = (CGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
-    CGSSetConnectionPropertyFn setProp = (CGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
-    if (defConn && setProp) {
-        CGSConnectionID cid = defConn();
-        setProp(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+    resolveCGSSymbols();
+    if (gCGSDefaultConn && gCGSSetProp) {
+        CGSConnectionID cid = gCGSDefaultConn();
+        gCGSSetProp(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
     }
+}
+
+static bool isCursorCurrentlyVisible(void) {
+    resolveCGSSymbols();
+    if (gCGCursorIsVisible) {
+        return gCGCursorIsVisible() != 0;
+    }
+    return true;
+}
+
+// Trackpad multi-touch / system gesture CGEventType codes (from AppKit NSEvent.h)
+static const uint32_t kGLEventRotate       = 18; // NSEventTypeRotate
+static const uint32_t kGLEventBeginGesture = 19; // NSEventTypeBeginGesture
+static const uint32_t kGLEventEndGesture   = 20; // NSEventTypeEndGesture
+static const uint32_t kGLEventGesture      = 29; // NSEventTypeGesture (3-finger swipe / Dock Space swipe)
+static const uint32_t kGLEventMagnify      = 30; // NSEventTypeMagnify
+static const uint32_t kGLEventSwipe        = 31; // NSEventTypeSwipe
+static const uint32_t kGLEventSmartMagnify = 32; // NSEventTypeSmartMagnify
+static const uint32_t kGLEventPressure     = 34; // NSEventTypePressure
+
+static bool isGestureEventType(CGEventType type) {
+    uint32_t t = (uint32_t)type;
+    return t == kGLEventGesture || t == kGLEventSwipe || t == kGLEventMagnify ||
+           t == kGLEventSmartMagnify || t == kGLEventRotate ||
+           t == kGLEventBeginGesture || t == kGLEventEndGesture || t == kGLEventPressure;
 }
 
 static int gLinkedEdges = 0;
@@ -37,11 +75,66 @@ static CGEventFlags gLastFlags = 0;
 static volatile double gCaptureIgnoreUntil = 0.0;
 static volatile double gEdgeCooldownUntil = 0.0;
 static volatile double gLastInjectTime = 0.0;
+static volatile double gLastVisCheckTime = 0.0;
 static volatile double gVirtualX = 0.0;
 static volatile double gVirtualY = 0.0;
+static volatile double gCaptureFreezeX = 0.0;
+static volatile double gCaptureFreezeY = 0.0;
 static volatile bool gCursorHidden = false;
+static volatile int gCursorHideCount = 0;
+static NSTimer *gCaptureWatchdog = nil;
 static CGRect gCachedBounds = {{0, 0}, {1920, 1080}};
 static NSInteger gLastDragPBCount = -1;
+
+// Must be called on the main thread (main RunLoop / event tap / watchdog / workspace notification).
+static void enforceCaptureCursorLock(bool forceReapply) {
+    if (!gCapturing) return;
+    bool drifted = false;
+    CGEventRef curEv = CGEventCreate(NULL);
+    if (curEv) {
+        CGPoint curPt = CGEventGetLocation(curEv);
+        CFRelease(curEv);
+        if (fabs(curPt.x - gCaptureFreezeX) > 0.5 || fabs(curPt.y - gCaptureFreezeY) > 0.5) {
+            drifted = true;
+        }
+    }
+    bool visible = isCursorCurrentlyVisible();
+    if (forceReapply || drifted || visible) {
+        enableBackgroundCursorHiding();
+        CGAssociateMouseAndMouseCursorPosition(false);
+        if (drifted) {
+            CGWarpMouseCursorPosition(CGPointMake(gCaptureFreezeX, gCaptureFreezeY));
+            CGAssociateMouseAndMouseCursorPosition(false);
+        }
+        if (visible || !gCursorHidden) {
+            CGDisplayHideCursor(CGMainDisplayID());
+            gCursorHidden = true;
+            if (gCursorHideCount < 16) {
+                gCursorHideCount++;
+            }
+        }
+    }
+}
+
+static void restoreCapturedCursor(void) {
+    if (gCaptureWatchdog) {
+        [gCaptureWatchdog invalidate];
+        gCaptureWatchdog = nil;
+    }
+    CGAssociateMouseAndMouseCursorPosition(true);
+    int tries = 0;
+    while (gCursorHideCount > 0 && tries < 16) {
+        CGDisplayShowCursor(CGMainDisplayID());
+        gCursorHideCount--;
+        tries++;
+    }
+    while (!isCursorCurrentlyVisible() && tries < 24) {
+        CGDisplayShowCursor(CGMainDisplayID());
+        tries++;
+    }
+    gCursorHidden = false;
+    gCursorHideCount = 0;
+}
 
 static CFMachPortRef gEventTap = NULL;
 static CFRunLoopSourceRef gTapSource = NULL;
@@ -604,6 +697,9 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
         if (gEventTap) {
             CGEventTapEnable(gEventTap, true);
         }
+        if (gCapturing) {
+            enforceCaptureCursorLock(true);
+        }
         return event;
     }
 
@@ -670,6 +766,30 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
             return NULL;
         }
         if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged) {
+            // Self-healing cursor lock: macOS WindowServer resets mouse-cursor association & unhides
+            // the cursor after 3-finger Space swipes, Mission Control, or system gestures.
+            // Detect any drift from freeze anchor or cursor visibility and IMMEDIATELY re-lock + re-hide!
+            CGPoint pt = CGEventGetLocation(event);
+            bool drifted = (fabs(pt.x - gCaptureFreezeX) > 0.5 || fabs(pt.y - gCaptureFreezeY) > 0.5);
+            bool checkVis = (now - gLastVisCheckTime) > 0.05;
+            if (drifted || (checkVis && isCursorCurrentlyVisible())) {
+                gLastVisCheckTime = now;
+                enableBackgroundCursorHiding();
+                CGAssociateMouseAndMouseCursorPosition(false);
+                if (drifted) {
+                    CGWarpMouseCursorPosition(CGPointMake(gCaptureFreezeX, gCaptureFreezeY));
+                    CGAssociateMouseAndMouseCursorPosition(false);
+                }
+                if (isCursorCurrentlyVisible()) {
+                    CGDisplayHideCursor(CGMainDisplayID());
+                    gCursorHidden = true;
+                    if (gCursorHideCount < 16) {
+                        gCursorHideCount++;
+                    }
+                }
+            } else if (checkVis) {
+                gLastVisCheckTime = now;
+            }
             if (now < gCaptureIgnoreUntil) {
                 return NULL;
             }
@@ -702,6 +822,20 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
             }
             return NULL;
         }
+        // Swallow multi-touch trackpad gestures (3-finger swipe / page swipe / pinch / zoom / rotate)
+        // while controlling a remote peer so macOS does not flip pages or unlock the local cursor!
+        if (isGestureEventType(type)) {
+            if ((now - gLastVisCheckTime) > 0.05) {
+                gLastVisCheckTime = now;
+                enforceCaptureCursorLock(false);
+            }
+            return NULL;
+        }
+        return event;
+    }
+
+    // Fast-path pass-through for trackpad gestures in local mode
+    if (isGestureEventType(type)) {
         return event;
     }
 
@@ -812,7 +946,15 @@ static void tryInstallEventTap(void) {
         CGEventMaskBit(kCGEventScrollWheel) |
         CGEventMaskBit(kCGEventKeyDown) |
         CGEventMaskBit(kCGEventKeyUp) |
-        CGEventMaskBit(kCGEventFlagsChanged);
+        CGEventMaskBit(kCGEventFlagsChanged) |
+        CGEventMaskBit(kGLEventRotate) |
+        CGEventMaskBit(kGLEventBeginGesture) |
+        CGEventMaskBit(kGLEventEndGesture) |
+        CGEventMaskBit(kGLEventGesture) |
+        CGEventMaskBit(kGLEventMagnify) |
+        CGEventMaskBit(kGLEventSwipe) |
+        CGEventMaskBit(kGLEventSmartMagnify) |
+        CGEventMaskBit(kGLEventPressure);
 
     gEventTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, glEventTapCallback, NULL);
     if (gEventTap != NULL) {
@@ -905,6 +1047,23 @@ void gl_darwin_init(const char *uiURL) {
         gLastClipChangeCount = [NSPasteboard generalPasteboard].changeCount;
         tryInstallEventTap();
 
+        // Re-lock & re-hide cursor immediately if macOS switches Spaces (e.g., 3-finger trackpad swipe)
+        // while controlling a remote peer so both devices' cursors can NEVER move together!
+        NSNotificationCenter *wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
+        [wsnc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+                          object:nil
+                           queue:[NSOperationQueue mainQueue]
+                      usingBlock:^(NSNotification * _Nonnull note) {
+            if (gCapturing) {
+                enforceCaptureCursorLock(true);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (gCapturing) {
+                        enforceCaptureCursorLock(true);
+                    }
+                });
+            }
+        }];
+
         gStatusCtrl.clipTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer * _Nonnull timer) {
             pollClipboard();
         }];
@@ -925,10 +1084,9 @@ void gl_darwin_run_loop(void) {
 
 void gl_darwin_stop(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gCapturing) {
-            CGAssociateMouseAndMouseCursorPosition(true);
-            CGDisplayShowCursor(CGMainDisplayID());
+        if (gCapturing || gCursorHidden || gCursorHideCount > 0) {
             gCapturing = false;
+            restoreCapturedCursor();
         }
         if (gEventTap) {
             CGEventTapEnable(gEventTap, false);
@@ -954,15 +1112,35 @@ void gl_darwin_set_remote_capture(bool active) {
     if (active) {
         // Freeze & hide local cursor immediately WITHOUT jumping to center!
         gCaptureIgnoreUntil = nowSec() + 0.015;
+        gLastVisCheckTime = nowSec();
         gLastFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
         gLeftMouseDown = false;
-        gCapturing = true;
         CGAssociateMouseAndMouseCursorPosition(false);
+        CGEventRef curEv = CGEventCreate(NULL);
+        if (curEv) {
+            CGPoint curPt = CGEventGetLocation(curEv);
+            gCaptureFreezeX = curPt.x;
+            gCaptureFreezeY = curPt.y;
+            CFRelease(curEv);
+        }
+        gCapturing = true;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (gCapturing && !gCursorHidden) {
-                CGDisplayHideCursor(CGMainDisplayID());
-                gCursorHidden = true;
+            if (!gCapturing) return;
+            enforceCaptureCursorLock(true);
+            if (gCaptureWatchdog) {
+                [gCaptureWatchdog invalidate];
+                gCaptureWatchdog = nil;
             }
+            // Lightweight capture-only watchdog (0% CPU when local) catches any WindowServer unlock
+            // mid-animation during 3-finger Space swipes or Mission Control.
+            gCaptureWatchdog = [NSTimer scheduledTimerWithTimeInterval:0.12 repeats:YES block:^(NSTimer * _Nonnull timer) {
+                if (!gCapturing) {
+                    [timer invalidate];
+                    gCaptureWatchdog = nil;
+                    return;
+                }
+                enforceCaptureCursorLock(false);
+            }];
         });
     } else {
         gEdgeCooldownUntil = nowSec() + 0.30;
@@ -970,9 +1148,8 @@ void gl_darwin_set_remote_capture(bool active) {
         gCapturing = false;
         CGAssociateMouseAndMouseCursorPosition(true);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (gCursorHidden) {
-                CGDisplayShowCursor(CGMainDisplayID());
-                gCursorHidden = false;
+            if (!gCapturing) {
+                restoreCapturedCursor();
             }
         });
     }
