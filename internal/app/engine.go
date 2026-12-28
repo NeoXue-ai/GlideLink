@@ -99,18 +99,19 @@ type Engine struct {
 	remoteHeldKey map[uint16]bool
 
 	// non-blocking coalescing outbound input pipeline so OS hooks NEVER block on TCP/TLS I/O or OS queries
-	inputMu     sync.Mutex
-	scaleX      float64
-	scaleY      float64
-	pendingDX   float64
-	pendingDY   float64
-	hasPendingM bool
-	moveEpoch   uint16
-	moveSeq     uint32
-	cumX        int32
-	cumY        int32
-	inputWake   chan struct{}
-	inputEvents chan outboundInput
+	inputMu         sync.Mutex
+	scaleX          float64
+	scaleY          float64
+	pendingDX       float64
+	pendingDY       float64
+	hasPendingM     bool
+	moveEpoch       uint16
+	moveSeq         uint32
+	cumX            int32
+	cumY            int32
+	lastOutNormPos  float32
+	inputWake       chan struct{}
+	inputEvents     chan outboundInput
 
 	// receiver-side idempotent cumulative cursor sync (shared by UDP fast-path & TCP pre-click sync)
 	recvMoveMu  sync.Mutex
@@ -867,7 +868,7 @@ func (e *Engine) handleLocalEdgeHit(edge identity.Edge, normPos float32) {
 	}
 	log.Printf("[edge] local cursor crossed %s edge (pos=%.2f) -> controlling %s (udp=%v)", edge, normPos, ps.Name, ps.UDPActive())
 	e.updateCaptureScale(ps)
-	epoch := e.beginRemoteMoveEpoch()
+	epoch := e.beginRemoteMoveEpoch(normPos)
 	e.driver.SetRemoteCapture(true)
 	_ = ps.SendJSON(protocol.MsgEnterScreen, protocol.ScreenTransitionPayload{
 		Edge:    string(edge.Opposite()),
@@ -876,7 +877,7 @@ func (e *Engine) handleLocalEdgeHit(edge identity.Edge, normPos float32) {
 	})
 }
 
-func (e *Engine) beginRemoteMoveEpoch() uint16 {
+func (e *Engine) beginRemoteMoveEpoch(normPos float32) uint16 {
 	e.inputMu.Lock()
 	e.moveEpoch++
 	if e.moveEpoch == 0 {
@@ -886,6 +887,7 @@ func (e *Engine) beginRemoteMoveEpoch() uint16 {
 	e.moveSeq = 0
 	e.cumX = 0
 	e.cumY = 0
+	e.lastOutNormPos = normPos
 	e.pendingDX = 0
 	e.pendingDY = 0
 	e.hasPendingM = false
@@ -1291,15 +1293,15 @@ func (e *Engine) handleLocalPhysicalActivity() {
 		return
 	}
 	log.Printf("[edge] physical activity detected locally -> reclaiming control from %s", snap.ActivePeer)
-	_, prevPeer, _ := e.topo.ReleaseToLocal()
 	e.resetRecvMouseSync("", 0, false)
 	e.driver.SetControlledByRemote(false)
-	e.releaseAllModifiersLocal()
+	_, prevPeer, _ := e.topo.ReleaseToLocal()
 	if prevPeer != "" {
 		if ps, ok := e.transport.Session(prevPeer); ok {
 			_ = ps.SendFrame(protocol.MsgReclaimControl, nil)
 		}
 	}
+	e.releaseAllModifiersLocal()
 }
 
 func (e *Engine) handleLocalClipboardChanged(content clipboard.Content) {
@@ -1443,21 +1445,32 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 		prevMode, prevPeer, prevEdge := e.topo.ReleaseToLocal()
 		e.clearPendingInput()
 		e.resetRecvMouseSync("", 0, false)
-		e.driver.SetRemoteCapture(false)
 		e.driver.SetControlledByRemote(false)
 		e.releaseAllModifiersLocal()
 		if prevMode == topology.ModeControllingRemote && prevPeer == ps.DeviceID {
 			log.Printf("[edge] cursor returned from %s onto our %s edge (pos=%.2f)", ps.Name, prevEdge, msg.NormPos)
 			nx, ny := edgeEntryNormalized(prevEdge, msg.NormPos)
+			// Position cursor cleanly BEFORE unhiding so it never flashes at center/old spot!
 			e.driver.WarpCursorNormalized(nx, ny)
 		}
+		e.driver.SetRemoteCapture(false)
 
 	case protocol.MsgReclaimControl:
 		log.Printf("[edge] %s reclaimed local control", ps.Name)
-		prevMode, prevPeer, _ := e.topo.ReleaseToLocal()
+		prevMode, prevPeer, prevEdge := e.topo.ReleaseToLocal()
 		e.clearPendingInput()
 		e.resetRecvMouseSync("", 0, false)
 		if prevMode == topology.ModeControllingRemote && prevPeer == ps.DeviceID {
+			e.inputMu.Lock()
+			normPos := e.lastOutNormPos
+			e.inputMu.Unlock()
+			if normPos <= 0 || normPos >= 1 {
+				normPos = 0.5
+			}
+			// Smoothly place cursor 6% inside the exit edge BEFORE unhiding:
+			// never flashes in center on Windows, never sticks on pixel-0 edge on macOS!
+			nx, ny := edgeReclaimNormalized(prevEdge, normPos)
+			e.driver.WarpCursorNormalized(nx, ny)
 			e.driver.SetRemoteCapture(false)
 		}
 
@@ -1784,6 +1797,27 @@ func edgeEntryNormalized(edge identity.Edge, normPos float32) (float32, float32)
 		return normPos, 0.02
 	case identity.EdgeBottom:
 		return normPos, 0.98
+	default:
+		return 0.5, 0.5
+	}
+}
+
+func edgeReclaimNormalized(edge identity.Edge, normPos float32) (float32, float32) {
+	if normPos < 0.10 {
+		normPos = 0.10
+	}
+	if normPos > 0.90 {
+		normPos = 0.90
+	}
+	switch edge {
+	case identity.EdgeLeft:
+		return 0.08, normPos
+	case identity.EdgeRight:
+		return 0.92, normPos
+	case identity.EdgeTop:
+		return normPos, 0.08
+	case identity.EdgeBottom:
+		return normPos, 0.92
 	default:
 		return 0.5, 0.5
 	}

@@ -40,15 +40,21 @@ type Driver struct {
 
 	captureIgnoreUntilNano atomic.Int64
 	edgeCooldownUntilNano  atomic.Int64
+	lastWarpNano           atomic.Int64
 	lastInjectNano         atomic.Int64
 	ignoreClipUntilNano    atomic.Int64
 
 	clipWriteMu sync.Mutex
 	pendingClip *clipboard.Content
 
-	virtualMu sync.Mutex
-	virtualX  int32
-	virtualY  int32
+	virtualMu   sync.Mutex
+	virtualX    int32
+	virtualY    int32
+	physAccum   int32
+	physLastX   int32
+	physLastY   int32
+	physHasLast bool
+	physLastNs  int64
 
 	anchorX atomic.Int32
 	anchorY atomic.Int32
@@ -185,7 +191,7 @@ func (d *Driver) SetRemoteCapture(active bool) {
 			procPostMessageW.Call(d.trayHwnd, wmAppCaptureState, 1, 0)
 		}
 	} else {
-		d.edgeCooldownUntilNano.Store(now + int64(300*time.Millisecond))
+		d.edgeCooldownUntilNano.Store(now + int64(400*time.Millisecond))
 		d.capturing.Store(false)
 		d.capturePending.Store(false)
 		if d.trayHwnd != 0 {
@@ -198,9 +204,18 @@ func (d *Driver) SetControlledByRemote(active bool) {
 	now := time.Now().UnixNano()
 	if active {
 		d.refreshScreenSize()
+		d.lastWarpNano.Store(now)
 		d.lastInjectNano.Store(now)
+		d.virtualMu.Lock()
+		d.physAccum = 0
+		d.physHasLast = false
+		d.virtualMu.Unlock()
 	} else {
-		d.edgeCooldownUntilNano.Store(now + int64(300*time.Millisecond))
+		d.edgeCooldownUntilNano.Store(now + int64(380*time.Millisecond))
+		d.virtualMu.Lock()
+		d.physAccum = 0
+		d.physHasLast = false
+		d.virtualMu.Unlock()
 	}
 	d.controlled.Store(active)
 }
@@ -212,12 +227,20 @@ func (d *Driver) WarpCursorNormalized(normX, normY float32) {
 	d.virtualMu.Lock()
 	d.virtualX = x
 	d.virtualY = y
+	d.physAccum = 0
+	d.physHasLast = false
 	d.virtualMu.Unlock()
-	d.lastInjectNano.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	d.lastWarpNano.Store(now)
+	d.lastInjectNano.Store(now)
+	d.captureIgnoreUntilNano.Store(now + int64(25*time.Millisecond))
 	procSetCursorPos.Call(uintptr(x), uintptr(y))
 }
 
 func (d *Driver) InjectMouseMoveRel(dx, dy int16) (identity.Edge, float32) {
+	if !d.controlled.Load() {
+		return "", 0.5
+	}
 	w, h := d.ScreenSize()
 	// Track exact virtual cursor position in memory (eliminates stale GetCursorPos rubber-banding!)
 	d.virtualMu.Lock()
@@ -277,6 +300,9 @@ func (d *Driver) InjectMouseMoveRel(dx, dy int16) (identity.Edge, float32) {
 }
 
 func (d *Driver) InjectMouseButton(button uint8, down bool) {
+	if down && !d.controlled.Load() {
+		return
+	}
 	d.lastInjectNano.Store(time.Now().UnixNano())
 	var flags uint32
 	var mdata uint32
@@ -328,6 +354,9 @@ func (d *Driver) InjectMouseButton(button uint8, down bool) {
 }
 
 func (d *Driver) InjectMouseWheel(dx, dy int16) {
+	if !d.controlled.Load() {
+		return
+	}
 	d.lastInjectNano.Store(time.Now().UnixNano())
 	if dy != 0 {
 		inp := mouseInputUnion{
@@ -354,6 +383,9 @@ func (d *Driver) InjectMouseWheel(dx, dy int16) {
 }
 
 func (d *Driver) InjectKey(hid uint16, down bool, mods uint16) {
+	if down && !d.controlled.Load() {
+		return
+	}
 	d.lastInjectNano.Store(time.Now().UnixNano())
 	vk, ok := protocol.HIDToWinVK(hid)
 	if !ok {
@@ -889,23 +921,48 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 
 	now := time.Now().UnixNano()
 
-	// Physical reclaim if controlled by a remote device (250ms grace window + >35px physical move or real click)
+	// Smooth touch-to-drive physical reclaim while controlled by a remote peer:
+	// All SendInput remote moves set LLMHF_INJECTED and returned above, so we only need a short
+	// 140ms post-warp grace window (SetCursorPos) + 14px cumulative real hardware movement (immune to
+	// desk vibration, yet instant & tug-of-war-free even while the remote peer is actively moving!).
 	if d.controlled.Load() {
-		recentlyInjected := (now - d.lastInjectNano.Load()) < int64(250*time.Millisecond)
-		if !recentlyInjected {
+		recentlyWarped := (now - d.lastWarpNano.Load()) < int64(140*time.Millisecond)
+		if !recentlyWarped {
 			reclaim := false
-			if wParam == wmLButtonDown || wParam == wmRButtonDown {
+			if wParam == wmLButtonDown || wParam == wmRButtonDown || wParam == wmMButtonDown ||
+				wParam == wmMouseWheel || wParam == wmMouseHWheel {
 				reclaim = true
 			} else if wParam == wmMouseMove {
 				d.virtualMu.Lock()
-				dist := abs32(ms.Pt.X-d.virtualX) + abs32(ms.Pt.Y-d.virtualY)
-				d.virtualMu.Unlock()
-				if dist > 35 {
-					reclaim = true
+				if (now - d.physLastNs) > int64(220*time.Millisecond) {
+					d.physAccum = 0
+					d.physHasLast = false
 				}
+				var step int32
+				if d.physHasLast {
+					step = abs32(ms.Pt.X-d.physLastX) + abs32(ms.Pt.Y-d.physLastY)
+				} else {
+					step = abs32(ms.Pt.X-d.virtualX) + abs32(ms.Pt.Y-d.virtualY)
+				}
+				d.physLastX = ms.Pt.X
+				d.physLastY = ms.Pt.Y
+				d.physHasLast = true
+				d.physLastNs = now
+				if step > 0 && step < 400 {
+					d.physAccum += step
+				} else if step >= 400 {
+					d.physAccum = 10
+				}
+				if d.physAccum >= 10 {
+					reclaim = true
+					d.physAccum = 0
+					d.physHasLast = false
+				}
+				d.virtualMu.Unlock()
 			}
 			if reclaim {
 				d.controlled.Store(false)
+				d.edgeCooldownUntilNano.Store(now + int64(380*time.Millisecond))
 				if d.cb.OnPhysicalActivity != nil {
 					go d.cb.OnPhysicalActivity()
 				}
@@ -1090,8 +1147,9 @@ func lowLevelKeyboardProc(nCode int32, wParam, lParam uintptr) uintptr {
 
 	down := wParam == wmKeyDown || wParam == wmSysKeyDown
 	if d.controlled.Load() && down {
-		if (time.Now().UnixNano() - d.lastInjectNano.Load()) >= int64(220*time.Millisecond) {
+		if (time.Now().UnixNano() - d.lastWarpNano.Load()) >= int64(140*time.Millisecond) {
 			d.controlled.Store(false)
+			d.edgeCooldownUntilNano.Store(time.Now().UnixNano() + int64(380*time.Millisecond))
 			if d.cb.OnPhysicalActivity != nil {
 				go d.cb.OnPhysicalActivity()
 			}

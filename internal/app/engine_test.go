@@ -96,12 +96,18 @@ func TestFullDualPeerEndToEndWorkflow(t *testing.T) {
 		return len(keys) == 1 && keys[0].HID == protocol.HIDC && keys[0].Down
 	}, "key injection on peer B")
 
-	// 3. Touch-to-drive physical reclaim on B
+	// 3. Touch-to-drive physical reclaim on B: verify A releases capture & smoothly warps 8% inside its right exit edge
 	drvB.Callbacks.OnPhysicalActivity()
 	waitFor(t, 2*time.Second, func() bool {
 		return engA.Snapshot().Topology.Mode == topology.ModeLocal &&
 			engB.Snapshot().Topology.Mode == topology.ModeLocal
 	}, "physical activity reclaim")
+	captA, _, ax, ay, _, _, _ := drvA.Snapshot()
+	wantAX := float32(0.92 * 1920)
+	wantAY := float32(0.5 * 1080)
+	if captA || ax < wantAX-2 || ax > wantAX+2 || ay < wantAY-2 || ay > wantAY+2 {
+		t.Fatalf("unexpected controller A cursor state after reclaim: capturing=%v pos=(%.1f, %.1f) want=(%.1f, %.1f)", captA, ax, ay, wantAX, wantAY)
+	}
 
 	// 4. Universal clipboard text sync A -> B (zero echo)
 	drvA.Callbacks.OnClipboardChanged(clipboard.Content{Kind: clipboard.KindText, Text: "丝滑互联测试"})

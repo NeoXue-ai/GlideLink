@@ -74,7 +74,10 @@ static CGEventFlags gLastFlags = 0;
 // bounce-back loops, and false physical-reclaim when macOS strips userData.
 static volatile double gCaptureIgnoreUntil = 0.0;
 static volatile double gEdgeCooldownUntil = 0.0;
+static volatile double gLastWarpTime = 0.0;
 static volatile double gLastInjectTime = 0.0;
+static volatile double gLastPhysTime = 0.0;
+static volatile int64_t gPhysAccum = 0;
 static volatile double gLastVisCheckTime = 0.0;
 static volatile double gVirtualX = 0.0;
 static volatile double gVirtualY = 0.0;
@@ -1135,22 +1138,46 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
 
     double now = nowSec();
 
-    // While controlled by a remote peer: only reclaim on deliberate local physical activity,
-    // NEVER on macOS echoes of our own injected mouse warps/moves!
+    // While controlled by a remote peer: reclaim smoothly on genuine local physical activity!
+    // Injected CGEventPost moves carry GL_MAGIC_TAG and already returned above, so we only need a
+    // brief 140ms post-warp grace window (NOT 250ms after every remote move) plus a 10px cumulative
+    // threshold so gentle local movement reclaims seamlessly with zero tug-of-war or desk-vibration false triggers.
     if (gControlled) {
-        bool recentlyInjected = (now - gLastInjectTime) < 0.25;
+        bool recentlyWarped = (now - gLastWarpTime) < 0.14;
         bool physical = false;
-        if (!recentlyInjected) {
+        if (!recentlyWarped) {
             if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged) {
-                int64_t dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
-                int64_t dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
-                if (llabs(dx) + llabs(dy) > 35) physical = true;
-            } else if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventKeyDown) {
+                // Extra safeguard: if macOS ever stripped GL_MAGIC_TAG on a synthetic CGEventPost echo,
+                // its location sits right on our injected (gVirtualX, gVirtualY) within 80ms -> ignore.
+                CGPoint pt = CGEventGetLocation(event);
+                bool looksLikeInjectedEcho = ((now - gLastInjectTime) < 0.08) &&
+                                             (fabs(pt.x - gVirtualX) < 2.0) &&
+                                             (fabs(pt.y - gVirtualY) < 2.0);
+                if (!looksLikeInjectedEcho) {
+                    int64_t dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+                    int64_t dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+                    int64_t step = llabs(dx) + llabs(dy);
+                    if (step > 0) {
+                        if ((now - gLastPhysTime) > 0.22) {
+                            gPhysAccum = 0;
+                        }
+                        gLastPhysTime = now;
+                        gPhysAccum += step;
+                        if (gPhysAccum >= 10) {
+                            physical = true;
+                            gPhysAccum = 0;
+                        }
+                    }
+                }
+            } else if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown ||
+                       type == kCGEventScrollWheel || type == kCGEventKeyDown) {
                 physical = true;
+                gPhysAccum = 0;
             }
         }
         if (physical) {
             gControlled = false;
+            gEdgeCooldownUntil = now + 0.38;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                 goDarwinPhysicalActivity();
             });
@@ -1597,7 +1624,7 @@ void gl_darwin_set_remote_capture(bool active) {
             }];
         });
     } else {
-        gEdgeCooldownUntil = nowSec() + 0.30;
+        gEdgeCooldownUntil = nowSec() + 0.40;
         gLastFlags = 0;
         gCapturing = false;
         CGAssociateMouseAndMouseCursorPosition(true);
@@ -1612,11 +1639,14 @@ void gl_darwin_set_remote_capture(bool active) {
 void gl_darwin_set_controlled_by_remote(bool active) {
     if (active) {
         mainDisplayBounds();
-        gLastInjectTime = nowSec();
+        gLastWarpTime = nowSec();
+        gLastInjectTime = gLastWarpTime;
+        gPhysAccum = 0;
     } else {
-        gEdgeCooldownUntil = nowSec() + 0.30;
+        gEdgeCooldownUntil = nowSec() + 0.38;
         gInjectedLeftDown = false;
         gInjectedRightDown = false;
+        gPhysAccum = 0;
     }
     gControlled = active;
 }
@@ -1624,7 +1654,12 @@ void gl_darwin_set_controlled_by_remote(bool active) {
 void gl_darwin_warp_cursor_norm(float normX, float normY) {
     CGRect b = mainDisplayBounds();
     CGPoint pt = CGPointMake(b.origin.x + clamp01f(normX) * b.size.width, b.origin.y + clamp01f(normY) * b.size.height);
-    gLastInjectTime = nowSec();
+    double t = nowSec();
+    gLastWarpTime = t;
+    gLastInjectTime = t;
+    gPhysAccum = 0;
+    gCaptureFreezeX = pt.x;
+    gCaptureFreezeY = pt.y;
     gVirtualX = pt.x;
     gVirtualY = pt.y;
     CGWarpMouseCursorPosition(pt);
@@ -1635,6 +1670,9 @@ void gl_darwin_warp_cursor_norm(float normX, float normY) {
 }
 
 int gl_darwin_inject_mouse_rel(int16_t dx, int16_t dy, float *outNormPos) {
+    if (!gControlled) {
+        return 0;
+    }
     CGRect b = gCachedBounds;
     // Use tracked virtual cursor position (eliminates stale CGEventCreate(NULL) rubber-banding!)
     CGFloat nx = gVirtualX + (CGFloat)dx;
@@ -1691,6 +1729,7 @@ int gl_darwin_inject_mouse_rel(int16_t dx, int16_t dy, float *outNormPos) {
 }
 
 void gl_darwin_inject_mouse_button(uint8_t button, bool down) {
+    if (down && !gControlled) return;
     gLastInjectTime = nowSec();
     CGPoint pt = CGPointMake(gVirtualX, gVirtualY);
 
@@ -1717,6 +1756,7 @@ void gl_darwin_inject_mouse_button(uint8_t button, bool down) {
 }
 
 void gl_darwin_inject_mouse_wheel(int16_t dx, int16_t dy) {
+    if (!gControlled) return;
     gLastInjectTime = nowSec();
     CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, (int32_t)dy, (int32_t)dx);
     if (ev) {
@@ -1727,6 +1767,7 @@ void gl_darwin_inject_mouse_wheel(int16_t dx, int16_t dy) {
 }
 
 void gl_darwin_inject_key(uint16_t macKeyCode, bool down, uint16_t mods) {
+    if (down && !gControlled) return;
     gLastInjectTime = nowSec();
     CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)macKeyCode, down);
     if (ev) {

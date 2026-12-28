@@ -224,6 +224,7 @@
     font-size: 11px; font-weight: 600; padding: 2px 9px; border-radius: 99px;
     background: rgba(56, 189, 248, 0.14); color: #38bdf8;
     border: 1px solid rgba(56, 189, 248, 0.28);
+    transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
   }
   .topo-chip.remote {
     background: rgba(16, 185, 129, 0.16); color: #34d399;
@@ -562,6 +563,9 @@ let STATE = null;
 let uploadPeerId = '';
 let toastTimer = null;
 let logsVisible = false;
+let lastPeersHTML = '';
+let lastTxHTML = '';
+const lastSlotHTML = {};
 
 const ICO_MAC = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>`;
 const ICO_WIN = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="13" rx="2"/><path d="M8 21h8M12 16v5"/></svg>`;
@@ -681,20 +685,24 @@ function render(st) {
     const el = document.getElementById('slot-' + edge);
     const pid = links[edge];
     const p = pid ? peerById[pid] : null;
-    el.className = 'slot slot-' + edge + (p ? ' filled' : '') + (topo.mode === 'controlling_remote' && topo.activeEdge === edge ? ' active-cursor' : '');
-    if (p) {
-      el.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;gap:4px;max-width:100%;min-width:0;overflow:hidden"><span style="opacity:.85;display:flex;flex-shrink:0">${devIcon(p.os)}</span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</span></div><div style="font-size:10px;opacity:0.78;margin-top:2px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${p.connected ? '已连 · ' + osLabel(p.os) : '离线'}</div>`;
-    } else {
-      el.textContent = edgeNames[edge];
+    const nextCls = 'slot slot-' + edge + (p ? ' filled' : '') + (topo.mode === 'controlling_remote' && topo.activeEdge === edge ? ' active-cursor' : '');
+    if (el.className !== nextCls) el.className = nextCls;
+    const nextHtml = p
+      ? `<div style="display:flex;align-items:center;justify-content:center;gap:4px;max-width:100%;min-width:0;overflow:hidden"><span style="opacity:.85;display:flex;flex-shrink:0">${devIcon(p.os)}</span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</span></div><div style="font-size:10px;opacity:0.78;margin-top:2px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${p.connected ? '已连 · ' + osLabel(p.os) : '离线'}</div>`
+      : edgeNames[edge];
+    if (lastSlotHTML[edge] !== nextHtml) {
+      lastSlotHTML[edge] = nextHtml;
+      el.innerHTML = nextHtml;
     }
   });
 
   // Peers list
   const listEl = document.getElementById('peerList');
+  let nextPeersHTML = '';
   if (!st.peers || st.peers.length === 0) {
-    listEl.innerHTML = '<div class="empty">正在同一 Wi-Fi 下自动发现设备…<br/>请确保另一台 Mac / Windows 也打开了 GlideLink</div>';
+    nextPeersHTML = '<div class="empty">正在同一 Wi-Fi 下自动发现设备…<br/>请确保另一台 Mac / Windows 也打开了 GlideLink</div>';
   } else {
-    listEl.innerHTML = st.peers.map(p => {
+    nextPeersHTML = st.peers.map(p => {
       const dotCls = p.connected ? 'dot online' : (p.discovered ? 'dot found' : 'dot');
       const rttStr = p.latencyMs > 0 ? ` · ${p.latencyMs < 1 ? p.latencyMs.toFixed(2) : p.latencyMs.toFixed(1)}ms` : '';
       const statusHtml = p.connected
@@ -731,6 +739,10 @@ function render(st) {
         </div>`;
     }).join('');
   }
+  if (lastPeersHTML !== nextPeersHTML) {
+    lastPeersHTML = nextPeersHTML;
+    listEl.innerHTML = nextPeersHTML;
+  }
 
   // Transfers
   const txCard = document.getElementById('txCard');
@@ -738,9 +750,10 @@ function render(st) {
   const txs = (st.transfers || []).slice(0, 5);
   if (txs.length === 0) {
     txCard.style.display = 'none';
+    lastTxHTML = '';
   } else {
     txCard.style.display = 'block';
-    txList.innerHTML = txs.map(t => {
+    const nextTxHTML = txs.map(t => {
       const pct = t.totalBytes > 0 ? Math.min(100, Math.round((t.doneBytes / t.totalBytes) * 100)) : (t.status === 'completed' ? 100 : 0);
       const dir = t.direction === 'send' ? '发送至 ' : '来自 ';
       let rightBtn = '';
@@ -759,6 +772,10 @@ function render(st) {
           <div class="bar"><div class="bar-fill ${t.status === 'completed' ? 'done' : ''}" style="width:${pct}%"></div></div>
         </div>`;
     }).join('');
+    if (lastTxHTML !== nextTxHTML) {
+      lastTxHTML = nextTxHTML;
+      txList.innerHTML = nextTxHTML;
+    }
   }
 
   // Settings
