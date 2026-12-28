@@ -16,16 +16,22 @@ echo "==> 1/5 运行全部单元测试与双端静态检查 (go vet)"
 go test -race ./...
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
 
-echo "==> 2/5 生成原生 macOS 应用图标 (AppIcon.icns)"
+echo "==> 2/5 生成原生 macOS (.icns) 与 Windows (.syso) 多分辨率应用图标"
 mkdir -p "$ICONSET_DIR"
 swift "$ROOT_DIR/packaging/generate-icon.swift" "$DIST_DIR/.icon-1024.png"
+for sz in 16 24 32 48 64 128 256 512; do
+  sips -z $sz $sz "$DIST_DIR/.icon-1024.png" --out "$DIST_DIR/.win-${sz}.png" >/dev/null
+done
 for sz in 16 32 128 256 512; do
-  sips -z $sz $sz "$DIST_DIR/.icon-1024.png" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+  cp "$DIST_DIR/.win-${sz}.png" "$ICONSET_DIR/icon_${sz}x${sz}.png"
   dbl=$((sz * 2))
   sips -z $dbl $dbl "$DIST_DIR/.icon-1024.png" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET_DIR" -o "$DIST_DIR/.AppIcon.icns"
-rm -rf "$ICONSET_DIR" "$DIST_DIR/.icon-1024.png"
+go run "$ROOT_DIR/packaging/gen-win-rsrc.go" "$ROOT_DIR/cmd/glidelink" \
+  "$DIST_DIR/.win-16.png" "$DIST_DIR/.win-24.png" "$DIST_DIR/.win-32.png" \
+  "$DIST_DIR/.win-48.png" "$DIST_DIR/.win-64.png" "$DIST_DIR/.win-256.png"
+rm -rf "$ICONSET_DIR" "$DIST_DIR/.icon-1024.png" "$DIST_DIR"/.win-*.png
 
 echo "==> 3/5 编译 macOS 原生应用 GlideLink.app ($(uname -m))"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"

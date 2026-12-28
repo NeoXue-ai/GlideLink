@@ -77,19 +77,37 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	mux.HandleFunc("/api/transfer/cancel", s.auth(s.handleTransferCancel))
 	mux.HandleFunc("/api/upload", s.auth(s.handleUploadSend))
 	mux.HandleFunc("/api/logs", s.auth(s.handleLogs))
+	mux.HandleFunc("/api/focus", s.auth(s.handleFocus))
 	mux.HandleFunc("/api/quit", s.auth(s.handleQuit))
 
 	s.httpSv = &http.Server{Handler: mux}
+	s.writePanelLock()
 	go func() {
 		_ = s.httpSv.Serve(ln)
 	}()
 	go func() {
 		<-ctx.Done()
+		s.removePanelLock()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = s.httpSv.Shutdown(shutCtx)
 	}()
 	return s.url, nil
+}
+
+func (s *Server) panelLockPath() string {
+	return filepath.Join(s.engine.Store().Dir(), "panel.lock")
+}
+
+func (s *Server) writePanelLock() {
+	_ = os.WriteFile(s.panelLockPath(), []byte(s.url), 0o600)
+}
+
+func (s *Server) removePanelLock() {
+	p := s.panelLockPath()
+	if cur, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(cur)) == s.url {
+		_ = os.Remove(p)
+	}
 }
 
 func (s *Server) URL() string   { return s.url }
@@ -397,6 +415,11 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		lines = lines[len(lines)-120:]
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"logs": strings.Join(lines, "\n")})
+}
+
+func (s *Server) handleFocus(w http.ResponseWriter, r *http.Request) {
+	s.engine.Driver().OpenControlPanel()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleQuit(w http.ResponseWriter, r *http.Request) {

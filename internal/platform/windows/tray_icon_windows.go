@@ -34,9 +34,21 @@ type bitmapInfoHeader struct {
 	BiClrImportant  uint32
 }
 
-// createGlideLinkTrayIcon draws a crisp 32x32 ARGB electric-blue rounded badge with two arrows
-// natively via CreateIconIndirect (zero external .ico resource required).
+// createGlideLinkTrayIcon prefers the high-DPI embedded PE icon resource (ID 1 from .syso),
+// falling back to a crisp 32x32 ARGB vector badge with a properly zero-initialized mask bitmap.
 func createGlideLinkTrayIcon() uintptr {
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	if hInst != 0 {
+		cx, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
+		cy, _, _ := procGetSystemMetrics.Call(smCySmIcon)
+		if cx == 0 || cy == 0 {
+			cx, cy = 32, 32
+		}
+		if hRes, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, cx, cy, 0); hRes != 0 {
+			return hRes
+		}
+	}
+
 	const sz = 32
 	var bih bitmapInfoHeader
 	bih.BiSize = uint32(unsafe.Sizeof(bih))
@@ -45,15 +57,15 @@ func createGlideLinkTrayIcon() uintptr {
 	bih.BiPlanes = 1
 	bih.BiBitCount = 32
 
-	var bits unsafe.Pointer
-	hColor, _, _ := procCreateDIBSection.Call(0, uintptr(unsafe.Pointer(&bih)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
-	if hColor == 0 || bits == nil {
+	var bitsAddr uintptr
+	hColor, _, _ := procCreateDIBSection.Call(0, uintptr(unsafe.Pointer(&bih)), 0, uintptr(unsafe.Pointer(&bitsAddr)), 0, 0)
+	if hColor == 0 || bitsAddr == 0 {
 		hFallback, _, _ := procLoadIconW.Call(0, idiApplication)
 		return hFallback
 	}
 	defer procDeleteObject.Call(hColor)
 
-	pixels := unsafe.Slice((*byte)(bits), sz*sz*4)
+	pixels := unsafe.Slice((*byte)(winPtr(bitsAddr)), sz*sz*4)
 	setPx := func(x, y int, r, g, b, a byte) {
 		if x < 0 || x >= sz || y < 0 || y >= sz {
 			return
@@ -107,7 +119,9 @@ func createGlideLinkTrayIcon() uintptr {
 		setPx(7+d, 20+d, 255, 255, 255, 255)
 	}
 
-	hMask, _, _ := procCreateBitmap.Call(sz, sz, 1, 1, 0)
+	// Properly zero-initialized 1-bit monochrome mask (NEVER pass NULL to CreateBitmap!)
+	var maskBits [sz * sz / 8]byte
+	hMask, _, _ := procCreateBitmap.Call(sz, sz, 1, 1, uintptr(unsafe.Pointer(&maskBits[0])))
 	if hMask == 0 {
 		hFallback, _, _ := procLoadIconW.Call(0, idiApplication)
 		return hFallback

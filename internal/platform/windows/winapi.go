@@ -81,6 +81,9 @@ const (
 
 	smCxScreen = 0
 	smCyScreen = 1
+	smCxSmIcon = 49
+	smCySmIcon = 50
+	imageIcon  = 1
 
 	inputMouse    = 0
 	inputKeyboard = 1
@@ -172,6 +175,8 @@ var (
 	procSetTimer                      = user32.NewProc("SetTimer")
 	procKillTimer                     = user32.NewProc("KillTimer")
 	procLoadIconW                     = user32.NewProc("LoadIconW")
+	procLoadImageW                    = user32.NewProc("LoadImageW")
+	procRegisterWindowMessageW        = user32.NewProc("RegisterWindowMessageW")
 	procCreatePopupMenu               = user32.NewProc("CreatePopupMenu")
 	procAppendMenuW                   = user32.NewProc("AppendMenuW")
 	procTrackPopupMenu                = user32.NewProc("TrackPopupMenu")

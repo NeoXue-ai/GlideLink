@@ -3,213 +3,406 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="theme-color" content="#0b0e16" />
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <title>GlideLink</title>
 <style>
   :root {
-    --bg: #0f1117;
-    --surface: #171b24;
-    --surface-2: #1f2533;
-    --border: rgba(255,255,255,0.08);
-    --text: #f3f5f9;
-    --muted: #8b95aa;
-    --accent: #3b82f6;
-    --accent-soft: rgba(59,130,246,0.16);
-    --green: #22c55e;
+    --bg: #0b0e16;
+    --surface: rgba(21, 26, 39, 0.86);
+    --surface-solid: #141926;
+    --surface-2: rgba(31, 38, 56, 0.72);
+    --border: rgba(255, 255, 255, 0.08);
+    --border-hi: rgba(56, 189, 248, 0.35);
+    --text: #f3f6fc;
+    --muted: #8b97b0;
+    --cyan: #22d3ee;
+    --blue: #3b82f6;
+    --violet: #8b5cf6;
+    --green: #10b981;
     --amber: #f59e0b;
-    --red: #ef4444;
-    --radius: 14px;
+    --red: #f43f5e;
+    --radius: 16px;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: var(--bg);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    background:
+      radial-gradient(ellipse 90% 42% at 50% -12%, rgba(56, 189, 248, 0.16), transparent 65%),
+      radial-gradient(ellipse 65% 34% at 88% 2%, rgba(139, 92, 246, 0.14), transparent 62%),
+      var(--bg);
+    background-attachment: fixed;
     color: var(--text);
     font-size: 13px;
     line-height: 1.45;
-    padding: 16px;
+    padding: 16px 16px 20px;
     user-select: none;
     -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
   }
+  body.os-darwin { padding-top: 34px; }
+
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 5px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 4px; }
+
+  /* Header */
   .header {
     display: flex; align-items: center; justify-content: space-between;
-    margin-bottom: 14px; padding-top: 4px;
+    margin-bottom: 14px; gap: 10px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .logo {
-    width: 34px; height: 34px; border-radius: 10px;
-    background: linear-gradient(135deg, #3b82f6, #06b6d4);
+  .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+  .logo-wrap {
+    width: 36px; height: 36px; border-radius: 11px; flex-shrink: 0;
+    background: linear-gradient(135deg, #06b6d4 0%, #3b82f6 52%, #7c3aed 100%);
     display: flex; align-items: center; justify-content: center;
-    font-size: 17px; font-weight: 700; color: #fff;
-    box-shadow: 0 4px 16px rgba(59,130,246,0.35);
+    box-shadow: 0 6px 20px rgba(34, 211, 238, 0.25), inset 0 1px 0 rgba(255,255,255,0.35);
   }
+  .logo-wrap svg { width: 20px; height: 20px; }
+  .brand-text { min-width: 0; }
+  .brand-row { display: flex; align-items: center; gap: 7px; }
   .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
-  .brand .sub { font-size: 11px; color: var(--muted); }
-  .header-actions { display: flex; gap: 6px; }
+  .live-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 99px;
+    background: rgba(16, 185, 129, 0.14); color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.28);
+  }
+  .live-pill.idle {
+    background: rgba(139, 151, 176, 0.12); color: var(--muted);
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+  .live-pill.paused {
+    background: rgba(245, 158, 11, 0.14); color: #fbbf24;
+    border-color: rgba(245, 158, 11, 0.28);
+  }
+  .pulse-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+  }
+  .brand .sub {
+    font-size: 11px; color: var(--muted); margin-top: 1px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .header-actions { display: flex; gap: 6px; flex-shrink: 0; }
 
+  /* Segmented Tab Bar */
+  .tabs {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+    background: rgba(255,255,255,0.04); border: 1px solid var(--border);
+    padding: 3px; border-radius: 12px; margin-bottom: 13px;
+  }
+  .tab-btn {
+    border: none; background: transparent; color: var(--muted);
+    padding: 7px 10px; border-radius: 9px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: all 0.18s ease;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active {
+    background: linear-gradient(180deg, rgba(59,130,246,0.22), rgba(59,130,246,0.12));
+    color: #fff;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.25), inset 0 1px 0 rgba(255,255,255,0.14);
+  }
+
+  /* Buttons */
   .btn {
-    border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border); background: rgba(255,255,255,0.05); color: var(--text);
     padding: 6px 11px; border-radius: 9px; font-size: 12px; font-weight: 500;
     cursor: pointer; transition: all 0.15s ease; display: inline-flex; align-items: center; gap: 5px;
   }
-  .btn:hover { background: #2a3245; border-color: rgba(255,255,255,0.16); }
-  .btn-primary { background: var(--accent); border-color: transparent; color: #fff; }
-  .btn-primary:hover { background: #2563eb; }
-  .btn-danger { color: #fca5a5; }
-  .btn-danger:hover { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.4); }
-  .btn-sm { padding: 4px 9px; font-size: 11px; border-radius: 7px; }
+  .btn:hover { background: rgba(255,255,255,0.1); border-color: rgba(255,255,255,0.16); }
+  .btn:active { transform: scale(0.97); }
+  .btn-primary {
+    background: linear-gradient(135deg, #0ea5e9, #3b82f6);
+    border-color: transparent; color: #fff; font-weight: 600;
+    box-shadow: 0 4px 14px rgba(14, 165, 233, 0.28);
+  }
+  .btn-primary:hover { filter: brightness(1.08); }
+  .btn-danger { color: #fda4af; }
+  .btn-danger:hover { background: rgba(244,63,94,0.15); border-color: rgba(244,63,94,0.38); }
+  .btn-sm { padding: 4px 10px; font-size: 11px; border-radius: 8px; }
+  .btn-icon { width: 30px; height: 30px; padding: 0; justify-content: center; border-radius: 9px; }
 
+  /* Glass Cards */
   .card {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 14px; margin-bottom: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 13px 14px;
+    margin-bottom: 11px;
+    backdrop-filter: blur(18px);
+    box-shadow: 0 8px 28px rgba(0,0,0,0.24), inset 0 1px 0 rgba(255,255,255,0.04);
   }
   .card-title {
-    font-size: 12px; font-weight: 600; color: var(--muted);
+    font-size: 11.5px; font-weight: 600; color: var(--muted);
     display: flex; align-items: center; justify-content: space-between;
     margin-bottom: 10px; letter-spacing: 0.02em;
   }
 
   .alert {
-    background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.35);
-    border-radius: var(--radius); padding: 12px; margin-bottom: 12px;
+    background: linear-gradient(135deg, rgba(245,158,11,0.16), rgba(245,158,11,0.06));
+    border: 1px solid rgba(245,158,11,0.38);
+    border-radius: var(--radius); padding: 11px 13px; margin-bottom: 11px;
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
   }
-  .alert p { font-size: 12px; color: #fde68a; }
+  .alert p { font-size: 12px; color: #fde68a; line-height: 1.4; }
 
-  /* 3x3 Visual Screen Layout */
+  /* Interactive Spatial Desk Stage */
+  .stage-wrap {
+    position: relative;
+    background:
+      radial-gradient(circle at 50% 50%, rgba(56, 189, 248, 0.08), transparent 68%),
+      rgba(9, 12, 20, 0.65);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 13px; padding: 10px;
+  }
   .grid-stage {
-    display: grid; grid-template-columns: 1fr 1.25fr 1fr; grid-template-rows: 46px 68px 46px;
-    gap: 8px; align-items: stretch;
+    display: grid;
+    grid-template-columns: 1fr 1.24fr 1fr;
+    grid-template-rows: 46px 76px 46px;
+    gap: 9px; align-items: stretch;
   }
   .slot {
-    border: 1px dashed rgba(255,255,255,0.14); border-radius: 10px;
+    position: relative;
+    border: 1px dashed rgba(255,255,255,0.12);
+    border-radius: 11px;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    font-size: 11px; color: var(--muted); cursor: pointer; transition: all 0.15s ease;
-    padding: 4px; text-align: center; background: rgba(255,255,255,0.015);
+    font-size: 11px; color: rgba(139,151,176,0.75);
+    cursor: pointer; transition: all 0.18s ease;
+    padding: 4px 6px; text-align: center;
+    background: rgba(255,255,255,0.015);
   }
-  .slot:hover { border-color: var(--accent); color: var(--text); background: var(--accent-soft); }
+  .slot:hover {
+    border-color: rgba(34, 211, 238, 0.6); color: var(--text);
+    background: rgba(34, 211, 238, 0.08);
+  }
   .slot.filled {
-    border-style: solid; border-color: rgba(59,130,246,0.5);
-    background: rgba(59,130,246,0.14); color: var(--text); font-weight: 600;
+    border-style: solid;
+    border-color: rgba(56, 189, 248, 0.45);
+    background: linear-gradient(155deg, rgba(14, 165, 233, 0.18), rgba(99, 102, 241, 0.12));
+    color: var(--text); font-weight: 600;
+    box-shadow: 0 4px 16px rgba(14, 165, 233, 0.14);
   }
-  .slot.active-cursor {
-    border-color: var(--green); box-shadow: 0 0 0 2px rgba(34,197,94,0.28);
+  .slot.filled::after {
+    content: ""; position: absolute; border-radius: 99px;
+    background: linear-gradient(90deg, var(--cyan), var(--violet));
+    box-shadow: 0 0 10px rgba(34, 211, 238, 0.85);
+  }
+  .slot-left.filled::after   { right: -6px; top: 24%; width: 3px; height: 52%; }
+  .slot-right.filled::after  { left: -6px;  top: 24%; width: 3px; height: 52%; }
+  .slot-top.filled::after    { bottom: -6px; left: 26%; height: 3px; width: 48%; }
+  .slot-bottom.filled::after { top: -6px;    left: 26%; height: 3px; width: 48%; }
+
+  .slot.active-cursor, .self-box.active-cursor {
+    border-color: #22d3ee !important;
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.25), 0 0 20px rgba(34, 211, 238, 0.22) !important;
   }
   .self-box {
     grid-column: 2; grid-row: 2;
-    background: linear-gradient(145deg, #1d273b, #151c2c);
-    border: 1.5px solid rgba(59,130,246,0.65); border-radius: 12px;
+    background: linear-gradient(155deg, rgba(30, 41, 66, 0.95), rgba(18, 24, 39, 0.95));
+    border: 1.5px solid rgba(59, 130, 246, 0.55); border-radius: 13px;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    padding: 6px; text-align: center;
+    padding: 6px 8px; text-align: center; transition: all 0.2s ease;
   }
-  .self-box .name { font-weight: 700; font-size: 12px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .self-box .tag { font-size: 10px; color: #93c5fd; margin-top: 2px; }
+  .self-box .dev-ico { margin-bottom: 3px; color: #38bdf8; display: flex; }
+  .self-box .name {
+    font-weight: 700; font-size: 12px; max-width: 100%;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .self-box .tag { font-size: 10px; color: #93c5fd; margin-top: 1px; }
   .slot-top { grid-column: 2; grid-row: 1; }
   .slot-left { grid-column: 1; grid-row: 2; }
   .slot-right { grid-column: 3; grid-row: 2; }
   .slot-bottom { grid-column: 2; grid-row: 3; }
 
-  /* Peer List */
+  .topo-chip {
+    font-size: 11px; font-weight: 600; padding: 2px 9px; border-radius: 99px;
+    background: rgba(56, 189, 248, 0.14); color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.28);
+  }
+  .topo-chip.remote {
+    background: rgba(16, 185, 129, 0.16); color: #34d399;
+    border-color: rgba(16, 185, 129, 0.32);
+  }
+
+  /* Peer Cards (also support direct drag-and-drop!) */
   .peer-item {
     background: var(--surface-2); border: 1px solid var(--border);
-    border-radius: 11px; padding: 10px 12px; margin-bottom: 8px;
+    border-radius: 13px; padding: 11px 12px; margin-bottom: 8px;
+    transition: all 0.16s ease;
   }
   .peer-item:last-child { margin-bottom: 0; }
-  .peer-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .peer-item.drop-over {
+    border-color: var(--cyan);
+    background: rgba(34, 211, 238, 0.12);
+    box-shadow: 0 0 18px rgba(34, 211, 238, 0.2);
+  }
+  .peer-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .peer-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .peer-avatar {
+    width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0;
+    background: rgba(255,255,255,0.05); border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center; color: #93c5fd;
+  }
+  .peer-avatar.online {
+    background: linear-gradient(145deg, rgba(16,185,129,0.2), rgba(14,165,233,0.16));
+    border-color: rgba(52, 211, 153, 0.35); color: #34d399;
+  }
   .peer-info { min-width: 0; }
-  .peer-name { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 6px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: #4b5563; flex-shrink: 0; }
-  .dot.online { background: var(--green); box-shadow: 0 0 8px rgba(34,197,94,0.6); }
-  .dot.found { background: var(--accent); }
+  .peer-name {
+    font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 6px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #475569; flex-shrink: 0; }
+  .dot.online { background: var(--green); box-shadow: 0 0 8px rgba(16,185,129,0.75); }
+  .dot.found { background: var(--cyan); box-shadow: 0 0 8px rgba(34,211,238,0.65); }
   .peer-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
-  .peer-actions { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
+  .peer-actions {
+    display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px;
+    align-items: center; justify-content: space-between;
+  }
+  .peer-actions-right { display: flex; gap: 5px; align-items: center; }
 
-  .edge-pills { display: inline-flex; gap: 3px; background: rgba(0,0,0,0.22); padding: 2px; border-radius: 7px; }
+  .edge-pills {
+    display: inline-flex; gap: 2px; background: rgba(0,0,0,0.28);
+    padding: 2px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.05);
+  }
   .edge-pill {
     border: none; background: transparent; color: var(--muted);
-    padding: 3px 7px; border-radius: 5px; font-size: 11px; cursor: pointer;
+    padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 500;
+    cursor: pointer; transition: all 0.15s ease;
   }
-  .edge-pill.on { background: var(--accent); color: #fff; font-weight: 600; }
+  .edge-pill:hover { color: var(--text); }
+  .edge-pill.on {
+    background: linear-gradient(135deg, #0ea5e9, #3b82f6);
+    color: #fff; font-weight: 600;
+    box-shadow: 0 2px 8px rgba(14,165,233,0.35);
+  }
 
   /* Transfers */
   .tx-row {
-    background: var(--surface-2); border-radius: 10px; padding: 9px 11px; margin-bottom: 7px;
+    background: var(--surface-2); border: 1px solid rgba(255,255,255,0.05);
+    border-radius: 11px; padding: 9px 11px; margin-bottom: 7px;
   }
   .tx-row:last-child { margin-bottom: 0; }
   .tx-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .tx-name { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tx-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
-  .bar { height: 5px; background: rgba(255,255,255,0.09); border-radius: 3px; margin-top: 6px; overflow: hidden; }
-  .bar-fill { height: 100%; background: var(--accent); transition: width 0.15s linear; }
-  .bar-fill.done { background: var(--green); }
+  .bar { height: 5px; background: rgba(255,255,255,0.08); border-radius: 99px; margin-top: 7px; overflow: hidden; }
+  .bar-fill {
+    height: 100%; border-radius: 99px;
+    background: linear-gradient(90deg, var(--cyan), var(--blue), var(--violet));
+    transition: width 0.16s linear;
+  }
+  .bar-fill.done { background: linear-gradient(90deg, #10b981, #22d3ee); }
 
-  /* Settings Toggles */
+  /* Settings */
   .setting-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 7px 0; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 9px 0; border-bottom: 1px solid rgba(255,255,255,0.06);
   }
-  .setting-row:last-child { border-bottom: none; padding-bottom: 0; }
-  .setting-label { font-size: 12.5px; }
-  .setting-desc { font-size: 11px; color: var(--muted); }
-  .switch {
-    position: relative; width: 38px; height: 22px; flex-shrink: 0;
-  }
+  .setting-row:first-child { padding-top: 2px; }
+  .setting-row:last-child { border-bottom: none; padding-bottom: 2px; }
+  .setting-label { font-size: 12.5px; font-weight: 500; }
+  .setting-desc { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .switch { position: relative; width: 40px; height: 23px; flex-shrink: 0; }
   .switch input { opacity: 0; width: 0; height: 0; }
   .slider {
-    position: absolute; inset: 0; background: #334155; border-radius: 22px; cursor: pointer; transition: 0.2s;
+    position: absolute; inset: 0; background: #2a3347; border-radius: 23px;
+    cursor: pointer; transition: 0.2s; border: 1px solid rgba(255,255,255,0.08);
   }
   .slider:before {
-    content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px;
+    content: ""; position: absolute; width: 17px; height: 17px; left: 2px; top: 2px;
     background: #fff; border-radius: 50%; transition: 0.2s;
+    box-shadow: 0 2px 5px rgba(0,0,0,0.35);
   }
-  input:checked + .slider { background: var(--accent); }
-  input:checked + .slider:before { transform: translateX(16px); }
+  input:checked + .slider {
+    background: linear-gradient(135deg, #0ea5e9, #3b82f6);
+    border-color: transparent;
+  }
+  input:checked + .slider:before { transform: translateX(17px); }
 
-  .input-row { display: flex; gap: 6px; margin-top: 8px; }
+  .input-row { display: flex; gap: 6px; margin-top: 7px; }
   input[type="text"] {
-    flex: 1; background: var(--surface-2); border: 1px solid var(--border);
-    color: var(--text); border-radius: 8px; padding: 6px 10px; font-size: 12px; outline: none;
+    flex: 1; min-width: 0; background: rgba(9,12,20,0.65); border: 1px solid var(--border);
+    color: var(--text); border-radius: 9px; padding: 7px 10px; font-size: 12px; outline: none;
+    transition: border-color 0.15s ease;
   }
-  input[type="text"]:focus { border-color: var(--accent); }
+  input[type="text"]:focus { border-color: var(--cyan); }
+
+  .log-box {
+    margin-top: 8px; background: rgba(5, 8, 14, 0.8); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 10px; max-height: 165px; overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px; color: #94a3b8; white-space: pre-wrap; word-break: break-all;
+    user-select: text; line-height: 1.45;
+  }
+
+  .kbd-row {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: var(--muted); padding-top: 2px;
+  }
+  .kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10.5px; color: #cbd5e1;
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
+    padding: 2px 7px; border-radius: 6px;
+  }
 
   /* Modal Overlay */
   .modal-bg {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.65); backdrop-filter: blur(4px);
+    position: fixed; inset: 0; background: rgba(4, 7, 14, 0.72); backdrop-filter: blur(8px);
     display: none; align-items: center; justify-content: center; padding: 18px; z-index: 99;
   }
   .modal-bg.open { display: flex; }
   .modal {
-    background: var(--surface); border: 1px solid rgba(255,255,255,0.14);
-    border-radius: 16px; padding: 20px; width: 100%; max-width: 340px; text-align: center;
-    box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+    background: #141926; border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: 18px; padding: 22px 20px; width: 100%; max-width: 340px; text-align: center;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.6), 0 0 36px rgba(14,165,233,0.12);
   }
   .pin-big {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 34px; font-weight: 800; letter-spacing: 6px; color: #60a5fa;
-    margin: 14px 0; padding: 10px; background: var(--surface-2); border-radius: 12px;
+    font-size: 34px; font-weight: 800; letter-spacing: 7px;
+    background: linear-gradient(90deg, #22d3ee, #60a5fa, #a78bfa);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    margin: 14px 0; padding: 10px; border-radius: 12px;
+    border: 1px solid rgba(255,255,255,0.08); background-color: rgba(255,255,255,0.03);
   }
   .pin-input {
     width: 100%; text-align: center; font-size: 24px; letter-spacing: 8px;
     font-family: ui-monospace, monospace; padding: 10px; margin: 12px 0;
   }
-  .empty { text-align: center; color: var(--muted); padding: 14px 8px; font-size: 12px; }
-  .footer-tip { text-align: center; font-size: 11px; color: var(--muted); margin-top: 8px; }
-  .err-msg { color: #fca5a5; font-size: 12px; margin-top: 6px; min-height: 16px; }
+  .empty { text-align: center; color: var(--muted); padding: 16px 8px; font-size: 12px; line-height: 1.6; }
+  .err-msg { color: #fda4af; font-size: 12px; margin-top: 4px; min-height: 16px; }
   .toast {
-    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
-    background: rgba(30,41,59,0.95); border: 1px solid rgba(59,130,246,0.5);
-    color: #fff; padding: 7px 14px; border-radius: 20px; font-size: 12px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.45); opacity: 0; pointer-events: none;
-    transition: opacity 0.2s ease; z-index: 120; white-space: nowrap;
+    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%) translateY(6px);
+    background: rgba(15, 23, 42, 0.94); border: 1px solid rgba(34, 211, 238, 0.45);
+    color: #fff; padding: 7px 15px; border-radius: 99px; font-size: 12px; font-weight: 500;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.5); opacity: 0; pointer-events: none;
+    transition: all 0.2s ease; z-index: 120; white-space: nowrap;
   }
-  .toast.show { opacity: 1; }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
 </style>
 </head>
 <body>
   <div class="header">
     <div class="brand">
-      <div class="logo">⇄</div>
-      <div>
-        <h1>GlideLink</h1>
+      <div class="logo-wrap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 9h13M14 5l4 4-4 4"/>
+          <path d="M19 15H6M10 11l-4 4 4 4"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-row">
+          <h1>GlideLink</h1>
+          <span class="live-pill idle" id="livePill"><span class="pulse-dot"></span><span id="livePillText">等待连接</span></span>
+        </div>
         <div class="sub" id="selfSub">正在初始化...</div>
       </div>
     </div>
@@ -221,81 +414,120 @@
 
   <div class="alert" id="permAlert" style="display:none">
     <p id="permText"></p>
-    <button class="btn btn-primary btn-sm" onclick="requestPerm()">一键开启</button>
+    <button class="btn btn-primary btn-sm" onclick="requestPerm()">去开启</button>
   </div>
 
-  <!-- Visual Screen Topology -->
-  <div class="card">
-    <div class="card-title">
-      <span>屏幕相对位置（点击边缘绑定已连接设备）</span>
-      <span id="topoBadge" style="color:#60a5fa">本机控制中</span>
-    </div>
-    <div class="grid-stage">
-      <div class="slot slot-top" id="slot-top" onclick="cycleEdge('top')">上方（未绑定）</div>
-      <div class="slot slot-left" id="slot-left" onclick="cycleEdge('left')">左侧（未绑定）</div>
-      <div class="self-box" id="selfBox">
-        <div class="name" id="selfName">本机</div>
-        <div class="tag" id="selfOS">本机屏幕</div>
+  <div class="tabs">
+    <button class="tab-btn active" id="tabBtnMain" onclick="switchTab('main')">设备与屏幕</button>
+    <button class="tab-btn" id="tabBtnSettings" onclick="switchTab('settings')">偏好与诊断</button>
+  </div>
+
+  <!-- TAB 1: Main Desk & Devices -->
+  <div class="tab-pane active" id="paneMain">
+    <div class="card">
+      <div class="card-title">
+        <span>屏幕空间布局</span>
+        <span class="topo-chip" id="topoBadge">本机控制中</span>
       </div>
-      <div class="slot slot-right" id="slot-right" onclick="cycleEdge('right')">右侧（未绑定）</div>
-      <div class="slot slot-bottom" id="slot-bottom" onclick="cycleEdge('bottom')">下方（未绑定）</div>
-    </div>
-  </div>
-
-  <!-- Devices -->
-  <div class="card">
-    <div class="card-title">
-      <span>同 Wi-Fi 设备</span>
-      <button class="btn btn-sm" onclick="toggleManualIP()">+ IP 手动配对</button>
-    </div>
-    <div id="manualBox" style="display:none; margin-bottom:10px">
-      <div class="input-row">
-        <input type="text" id="manualIpInput" placeholder="输入对方局域网 IP，如 192.168.1.25" />
-        <button class="btn btn-primary btn-sm" onclick="startManualPair()">配对</button>
+      <div class="stage-wrap">
+        <div class="grid-stage">
+          <div class="slot slot-top" id="slot-top" onclick="cycleEdge('top')">上方</div>
+          <div class="slot slot-left" id="slot-left" onclick="cycleEdge('left')">左侧</div>
+          <div class="self-box" id="selfBox">
+            <div class="dev-ico" id="selfIco"></div>
+            <div class="name" id="selfName">本机</div>
+            <div class="tag" id="selfOS">本机屏幕</div>
+          </div>
+          <div class="slot slot-right" id="slot-right" onclick="cycleEdge('right')">右侧</div>
+          <div class="slot slot-bottom" id="slot-bottom" onclick="cycleEdge('bottom')">下方</div>
+        </div>
       </div>
     </div>
-    <div id="peerList"><div class="empty">正在同一 Wi-Fi 下自动搜索其他 GlideLink 设备...</div></div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>同 Wi-Fi 设备</span>
+        <button class="btn btn-sm" onclick="toggleManualIP()">+ IP 配对</button>
+      </div>
+      <div id="manualBox" style="display:none; margin-bottom:10px">
+        <div class="input-row" style="margin-top:0">
+          <input type="text" id="manualIpInput" placeholder="输入对方局域网 IP，如 192.168.1.25" onkeydown="if(event.key==='Enter')startManualPair()" />
+          <button class="btn btn-primary btn-sm" onclick="startManualPair()">配对</button>
+        </div>
+      </div>
+      <div id="peerList"><div class="empty">正在同一 Wi-Fi 下自动搜索 GlideLink 设备...</div></div>
+    </div>
+
+    <div class="card" id="txCard" style="display:none">
+      <div class="card-title"><span>最近文件传输</span></div>
+      <div id="txList"></div>
+    </div>
   </div>
 
-  <!-- Transfers -->
-  <div class="card" id="txCard" style="display:none">
-    <div class="card-title"><span>最近文件传输</span></div>
-    <div id="txList"></div>
-  </div>
-
-  <!-- Settings -->
-  <div class="card">
-    <div class="card-title"><span>偏好设置</span></div>
-    <div class="setting-row">
-      <div><div class="setting-label">开机自动静默启动</div><div class="setting-desc">无需命令行或外部脚本，开机即连</div></div>
-      <label class="switch"><input type="checkbox" id="optAutoStart" onchange="saveBool('autoStart', this.checked)"><span class="slider"></span></label>
-    </div>
-    <div class="setting-row">
-      <div><div class="setting-label">边缘拖动穿屏传文件</div><div class="setting-desc">拖文件到已绑定屏幕边缘即可满速直传</div></div>
-      <label class="switch"><input type="checkbox" id="optEdgeDrag" onchange="saveBool('edgeDragEnabled', this.checked)"><span class="slider"></span></label>
-    </div>
-    <div class="setting-row">
-      <div><div class="setting-label">跨机通用剪贴板</div><div class="setting-desc">复制文字、截图、文件到对面直接粘贴</div></div>
-      <label class="switch"><input type="checkbox" id="optClip" onchange="saveBool('clipboardSync', this.checked)"><span class="slider"></span></label>
-    </div>
-    <div class="setting-row">
-      <div><div class="setting-label">跨系统智能映射 Cmd ↔ Ctrl</div><div class="setting-desc">Mac ↔ Win 互控时自动适配复制/粘贴快捷键</div></div>
-      <label class="switch"><input type="checkbox" id="optCmdCtrl" onchange="saveBool('smartCmdCtrl', this.checked)"><span class="slider"></span></label>
-    </div>
-    <div class="setting-row" style="flex-direction:column; align-items:stretch;">
-      <div class="setting-label">文件默认接收目录</div>
-      <div class="input-row">
-        <input type="text" id="optReceiveDir" />
-        <button class="btn btn-sm" onclick="saveReceiveDir()">保存</button>
+  <!-- TAB 2: Preferences & Diagnostics -->
+  <div class="tab-pane" id="paneSettings">
+    <div class="card">
+      <div class="card-title"><span>互联体验</span></div>
+      <div class="setting-row">
+        <div><div class="setting-label">开机自动静默启动</div><div class="setting-desc">开机后自动驻留状态栏，无需手工开启</div></div>
+        <label class="switch"><input type="checkbox" id="optAutoStart" onchange="saveBool('autoStart', this.checked)"><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div><div class="setting-label">边缘拖动极光穿屏传文件</div><div class="setting-desc">拖动文件即刻触发双屏光幕，松手满速直传</div></div>
+        <label class="switch"><input type="checkbox" id="optEdgeDrag" onchange="saveBool('edgeDragEnabled', this.checked)"><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div><div class="setting-label">跨机通用剪贴板</div><div class="setting-desc">自动同步文本、高清截图与文件，零回环</div></div>
+        <label class="switch"><input type="checkbox" id="optClip" onchange="saveBool('clipboardSync', this.checked)"><span class="slider"></span></label>
+      </div>
+      <div class="setting-row">
+        <div><div class="setting-label">跨系统智能映射 Cmd ↔ Ctrl</div><div class="setting-desc">Mac ↔ Windows 互控时复制/粘贴快捷键直觉一致</div></div>
+        <label class="switch"><input type="checkbox" id="optCmdCtrl" onchange="saveBool('smartCmdCtrl', this.checked)"><span class="slider"></span></label>
       </div>
     </div>
-    <div class="setting-row" id="winFwRow" style="display:none">
-      <div><div class="setting-label">Windows 局域网防火墙</div><div class="setting-desc">发现不到设备时一键放行私有网络端口</div></div>
-      <button class="btn btn-sm" onclick="requestPerm()">一键放行</button>
+
+    <div class="card">
+      <div class="card-title"><span>设备与存储</span></div>
+      <div class="setting-row" style="flex-direction:column; align-items:stretch;">
+        <div class="setting-label">本机显示名称</div>
+        <div class="input-row">
+          <input type="text" id="optDeviceName" onkeydown="if(event.key==='Enter')saveDeviceName()" />
+          <button class="btn btn-sm" onclick="saveDeviceName()">保存</button>
+        </div>
+      </div>
+      <div class="setting-row" style="flex-direction:column; align-items:stretch;">
+        <div class="setting-label">文件默认接收目录</div>
+        <div class="input-row">
+          <input type="text" id="optReceiveDir" onkeydown="if(event.key==='Enter')saveReceiveDir()" />
+          <button class="btn btn-sm" onclick="saveReceiveDir()">保存</button>
+        </div>
+      </div>
+      <div class="setting-row" id="winFwRow" style="display:none">
+        <div><div class="setting-label">Windows 局域网防火墙</div><div class="setting-desc">发现不到设备时一键放行 41890-41892 端口</div></div>
+        <button class="btn btn-sm" onclick="requestPerm()">一键放行</button>
+      </div>
+      <div class="setting-row" id="macPermRow" style="display:none">
+        <div><div class="setting-label">macOS 辅助功能权限</div><div class="setting-desc" id="macPermState">检测中...</div></div>
+        <button class="btn btn-sm" onclick="requestPerm()">打开设置</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>安全与诊断</span>
+        <button class="btn btn-sm" onclick="toggleLogs()">查看实时日志</button>
+      </div>
+      <div class="kbd-row" style="margin-bottom:7px">
+        <span>紧急脱离控制热键</span>
+        <span class="kbd">Ctrl + Alt/Opt + Shift + Esc</span>
+      </div>
+      <div class="kbd-row">
+        <span>本机 TLS 1.3 指纹</span>
+        <span class="kbd" id="certBadge">-</span>
+      </div>
+      <div id="logBox" class="log-box" style="display:none"></div>
     </div>
   </div>
-
-  <div class="footer-tip">紧急脱离鼠标热键：Ctrl + Alt/Option + Shift + Esc</div>
 
   <!-- Incoming PIN Display Modal -->
   <div class="modal-bg" id="incomingPinModal">
@@ -303,7 +535,7 @@
       <h3 style="font-size:15px">新设备请求配对</h3>
       <p style="font-size:12px; color:var(--muted); margin-top:4px" id="incomingPinDesc"></p>
       <div class="pin-big" id="incomingPinCode">000000</div>
-      <p style="font-size:11px; color:var(--muted); margin-bottom:12px">请在对方设备的 GlideLink 中输入上面 6 位数字</p>
+      <p style="font-size:11px; color:var(--muted); margin-bottom:14px">请在对方设备的 GlideLink 中输入上面 6 位数字</p>
       <button class="btn" onclick="cancelIncomingPair()">取消</button>
     </div>
   </div>
@@ -313,9 +545,9 @@
     <div class="modal">
       <h3 style="font-size:15px">输入配对码</h3>
       <p style="font-size:12px; color:var(--muted); margin-top:4px" id="outgoingPinDesc">请输入对方屏幕上显示的 6 位数字</p>
-      <input type="text" maxlength="6" class="pin-input" id="outgoingPinField" placeholder="______" />
+      <input type="text" maxlength="6" class="pin-input" id="outgoingPinField" placeholder="______" onkeydown="if(event.key==='Enter')submitOutgoingPIN()" />
       <div class="err-msg" id="pairErr"></div>
-      <div style="display:flex; gap:8px; justify-content:center; margin-top:8px">
+      <div style="display:flex; gap:8px; justify-content:center; margin-top:10px">
         <button class="btn" onclick="closeOutgoingModal()">取消</button>
         <button class="btn btn-primary" onclick="submitOutgoingPIN()">确认配对</button>
       </div>
@@ -330,6 +562,19 @@ const TOKEN = new URLSearchParams(location.search).get('token') || '';
 let STATE = null;
 let uploadPeerId = '';
 let toastTimer = null;
+let logsVisible = false;
+
+const ICO_MAC = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>`;
+const ICO_WIN = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="13" rx="2"/><path d="M8 21h8M12 16v5"/></svg>`;
+
+function devIcon(os) { return os === 'darwin' ? ICO_MAC : ICO_WIN; }
+
+function switchTab(name) {
+  document.getElementById('tabBtnMain').classList.toggle('active', name === 'main');
+  document.getElementById('tabBtnSettings').classList.toggle('active', name === 'settings');
+  document.getElementById('paneMain').classList.toggle('active', name === 'main');
+  document.getElementById('paneSettings').classList.toggle('active', name === 'settings');
+}
 
 function showToast(msg) {
   const el = document.getElementById('toast');
@@ -370,33 +615,62 @@ function esc(s) {
 
 function render(st) {
   STATE = st;
+  document.body.classList.toggle('os-darwin', st.selfOs === 'darwin');
+
   const connCnt = (st.peers || []).filter(p => p.connected).length;
-  document.getElementById('selfSub').textContent = `${st.selfIp} · ${connCnt > 0 ? '已连接 ' + connCnt + ' 台' : '同 Wi-Fi 等待连接'}`;
+  const pill = document.getElementById('livePill');
+  const pillText = document.getElementById('livePillText');
+  if (st.paused) {
+    pill.className = 'live-pill paused';
+    pillText.textContent = '已暂停';
+  } else if (connCnt > 0) {
+    pill.className = 'live-pill';
+    pillText.textContent = `已连 ${connCnt} 台`;
+  } else {
+    pill.className = 'live-pill idle';
+    pillText.textContent = '等待连接';
+  }
+  document.getElementById('selfSub').textContent = `${st.selfName} · ${st.selfIp}`;
+  document.getElementById('selfIco').innerHTML = devIcon(st.selfOs);
   document.getElementById('selfName').textContent = st.selfName;
   document.getElementById('selfOS').textContent = `${osLabel(st.selfOs)} · 本机`;
+  document.getElementById('certBadge').textContent = st.certShort || '-';
 
   const pauseBtn = document.getElementById('pauseBtn');
   pauseBtn.textContent = st.paused ? '恢复' : '暂停';
   pauseBtn.className = st.paused ? 'btn btn-sm btn-primary' : 'btn btn-sm';
 
-  // Permissions alert (macOS Accessibility)
+  // Permissions alert & status
   const permAlert = document.getElementById('permAlert');
   if (st.selfOs === 'darwin' && st.permissions && !st.permissions.accessibilityGranted) {
     permAlert.style.display = 'flex';
-    document.getElementById('permText').textContent = st.permissions.accessibilityHint || '请授予辅助功能权限以开启鼠键共享';
+    document.getElementById('permText').textContent = st.permissions.accessibilityHint || '需要授予辅助功能权限才能跨屏控鼠';
   } else {
     permAlert.style.display = 'none';
   }
   document.getElementById('winFwRow').style.display = st.selfOs === 'windows' ? 'flex' : 'none';
+  document.getElementById('macPermRow').style.display = st.selfOs === 'darwin' ? 'flex' : 'none';
+  if (st.selfOs === 'darwin') {
+    const ok = st.permissions && st.permissions.accessibilityGranted;
+    document.getElementById('macPermState').textContent = ok ? '已授权 · 跨屏控鼠正常' : '未授权 · 请在系统设置中添加 GlideLink';
+  }
 
   // Topology badge & 4 slots
   const topo = st.topology || { mode: 'local' };
   const topoBadge = document.getElementById('topoBadge');
-  if (st.paused) topoBadge.textContent = '已暂停';
-  else if (topo.mode === 'controlling_remote') topoBadge.textContent = '正在控制对面屏幕';
-  else if (topo.mode === 'controlled_by_remote') topoBadge.textContent = '对面正在控制本机';
-  else topoBadge.textContent = '本机控制中';
-
+  if (st.paused) {
+    topoBadge.textContent = '已暂停';
+    topoBadge.className = 'topo-chip';
+  } else if (topo.mode === 'controlling_remote') {
+    topoBadge.textContent = '正在控制对面屏幕';
+    topoBadge.className = 'topo-chip remote';
+  } else if (topo.mode === 'controlled_by_remote') {
+    topoBadge.textContent = '对面正在控制本机';
+    topoBadge.className = 'topo-chip remote';
+  } else {
+    topoBadge.textContent = '本机控制中';
+    topoBadge.className = 'topo-chip';
+  }
   document.getElementById('selfBox').classList.toggle('active-cursor', topo.mode === 'local');
 
   const edgeNames = { top: '上方', left: '左侧', right: '右侧', bottom: '下方' };
@@ -410,39 +684,43 @@ function render(st) {
     const p = pid ? peerById[pid] : null;
     el.className = 'slot slot-' + edge + (p ? ' filled' : '') + (topo.mode === 'controlling_remote' && topo.activeEdge === edge ? ' active-cursor' : '');
     if (p) {
-      el.innerHTML = `<div style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</div><div style="font-size:10px;opacity:0.8">${p.connected ? '已连 · ' + osLabel(p.os) : '离线'}</div>`;
+      el.innerHTML = `<div style="display:flex;align-items:center;gap:4px;max-width:100%"><span style="opacity:.85;display:flex;flex-shrink:0">${devIcon(p.os)}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</span></div><div style="font-size:10px;opacity:0.78;margin-top:2px">${p.connected ? '已连 · ' + osLabel(p.os) : '离线'}</div>`;
     } else {
-      el.textContent = edgeNames[edge] + '（点此绑定）';
+      el.textContent = edgeNames[edge];
     }
   });
 
   // Peers list
   const listEl = document.getElementById('peerList');
   if (!st.peers || st.peers.length === 0) {
-    listEl.innerHTML = '<div class="empty">正在同一 Wi-Fi 下自动发现设备…<br/>请确认另一台 Mac / Windows 也打开了 GlideLink</div>';
+    listEl.innerHTML = '<div class="empty">正在同一 Wi-Fi 下自动发现设备…<br/>请确保另一台 Mac / Windows 也打开了 GlideLink</div>';
   } else {
     listEl.innerHTML = st.peers.map(p => {
       const dotCls = p.connected ? 'dot online' : (p.discovered ? 'dot found' : 'dot');
-      const statusTxt = p.connected ? '已加密连接' : (p.trusted ? '已配对 · 等待上线' : '同 Wi-Fi 发现');
+      const statusTxt = p.connected ? 'TLS 1.3 已连' : (p.trusted ? '已配对 · 等待上线' : '同 Wi-Fi 发现');
       let actions = '';
       if (!p.trusted) {
         actions = `<button class="btn btn-primary btn-sm" onclick="startPair('${esc(p.ip)}', ${p.controlPort || 41891}, '${esc(p.name)}')">配对连接</button>`;
       } else {
-        const edges = [['left','左'],['right','右'],['top','上'],['bottom','下']].map(([k,lbl]) =>
+        const edges = [['left','← 左'],['right','右 →'],['top','↑ 上'],['bottom','↓ 下']].map(([k,lbl]) =>
           `<button class="edge-pill ${p.linkedEdge === k ? 'on' : ''}" onclick="setEdge('${k}','${esc(p.deviceId)}')">${lbl}</button>`
         ).join('');
         actions = `
           <div class="edge-pills">${edges}</div>
-          ${p.connected ? `<button class="btn btn-sm" onclick="pickFilesForPeer('${esc(p.deviceId)}')">发文件</button>` : ''}
-          <button class="btn btn-sm btn-danger" onclick="unpair('${esc(p.deviceId)}')">取消配对</button>
-        `;
+          <div class="peer-actions-right">
+            ${p.connected ? `<button class="btn btn-sm" onclick="pickFilesForPeer('${esc(p.deviceId)}')">发文件</button>` : ''}
+            <button class="btn btn-sm btn-danger" onclick="unpair('${esc(p.deviceId)}')">解绑</button>
+          </div>`;
       }
       return `
-        <div class="peer-item">
+        <div class="peer-item" data-peer="${esc(p.deviceId)}" ondragover="onPeerDragOver(event,this)" ondragleave="onPeerDragLeave(this)" ondrop="onPeerDrop(event,this,'${esc(p.deviceId)}')">
           <div class="peer-top">
-            <div class="peer-info">
-              <div class="peer-name"><span class="${dotCls}"></span>${esc(p.name)}</div>
-              <div class="peer-meta">${osLabel(p.os)} · ${esc(p.ip || '-')} · ${statusTxt}</div>
+            <div class="peer-left">
+              <div class="peer-avatar ${p.connected ? 'online' : ''}">${devIcon(p.os)}</div>
+              <div class="peer-info">
+                <div class="peer-name"><span class="${dotCls}"></span>${esc(p.name)}</div>
+                <div class="peer-meta">${osLabel(p.os)} · ${esc(p.ip || '-')} · ${statusTxt}</div>
+              </div>
             </div>
           </div>
           <div class="peer-actions">${actions}</div>
@@ -460,7 +738,7 @@ function render(st) {
     txCard.style.display = 'block';
     txList.innerHTML = txs.map(t => {
       const pct = t.totalBytes > 0 ? Math.min(100, Math.round((t.doneBytes / t.totalBytes) * 100)) : (t.status === 'completed' ? 100 : 0);
-      const dir = t.direction === 'send' ? '发送给 ' : '收到自 ';
+      const dir = t.direction === 'send' ? '发送至 ' : '来自 ';
       let rightBtn = '';
       if (t.status === 'transferring') {
         rightBtn = `<button class="btn btn-sm btn-danger" onclick="cancelTx('${esc(t.transferId)}')">取消</button>`;
@@ -485,6 +763,8 @@ function render(st) {
   document.getElementById('optEdgeDrag').checked = !!cfg.edgeDragEnabled;
   document.getElementById('optClip').checked = !!cfg.clipboardSync;
   document.getElementById('optCmdCtrl').checked = !!cfg.smartCmdCtrl;
+  const nameEl = document.getElementById('optDeviceName');
+  if (document.activeElement !== nameEl) nameEl.value = st.selfName || '';
   const dirEl = document.getElementById('optReceiveDir');
   if (document.activeElement !== dirEl) dirEl.value = cfg.receiveDir || '';
 
@@ -503,12 +783,13 @@ async function togglePause() { await api('/api/pause', { paused: !STATE.paused }
 async function quitApp() { await api('/api/quit', {}); window.close(); }
 async function requestPerm() { await api('/api/permissions/request', {}); }
 async function saveBool(key, val) { await api('/api/settings', { [key]: val }); }
+async function saveDeviceName() {
+  const v = document.getElementById('optDeviceName').value.trim();
+  if (v) { await api('/api/settings', { deviceName: v }); showToast('设备名称已更新'); }
+}
 async function saveReceiveDir() {
   const v = document.getElementById('optReceiveDir').value.trim();
-  if (v) {
-    await api('/api/settings', { receiveDir: v });
-    showToast('已保存接收目录');
-  }
+  if (v) { await api('/api/settings', { receiveDir: v }); showToast('接收目录已保存'); }
 }
 async function setEdge(edge, peerId) {
   const edgeLabel = { left: '左侧', right: '右侧', top: '上方', bottom: '下方' }[edge] || edge;
@@ -518,13 +799,13 @@ async function setEdge(edge, peerId) {
     showToast('已取消边缘绑定');
   } else {
     await api('/api/layout', { edge, peerId });
-    showToast('已设在' + edgeLabel + '，鼠标向该方向滑即可切屏');
+    showToast('已设为' + edgeLabel + '，滑向该侧即可无缝切屏');
   }
 }
 async function cycleEdge(edge) {
   if (!STATE) return;
   const trusted = (STATE.peers || []).filter(p => p.trusted);
-  if (trusted.length === 0) return;
+  if (trusted.length === 0) { showToast('请先在下方配对设备'); return; }
   const cur = STATE.settings?.edgeLinks?.[edge] || '';
   const idx = trusted.findIndex(p => p.deviceId === cur);
   if (idx === -1) await api('/api/layout', { edge, peerId: trusted[0].deviceId });
@@ -534,7 +815,9 @@ async function cycleEdge(edge) {
 
 function toggleManualIP() {
   const box = document.getElementById('manualBox');
-  box.style.display = box.style.display === 'none' ? 'block' : 'none';
+  const show = box.style.display === 'none';
+  box.style.display = show ? 'block' : 'none';
+  if (show) document.getElementById('manualIpInput').focus();
 }
 
 async function startManualPair() {
@@ -566,6 +849,7 @@ async function submitOutgoingPIN() {
   try {
     await api('/api/pair/submit', { pin });
     closeOutgoingModal();
+    showToast('配对成功');
   } catch (e) {
     document.getElementById('pairErr').textContent = e.message;
   }
@@ -573,9 +857,24 @@ async function submitOutgoingPIN() {
 
 function closeOutgoingModal() { document.getElementById('outgoingPinModal').classList.remove('open'); }
 async function cancelIncomingPair() { await api('/api/pair/cancel', {}); }
-async function unpair(peerId) { await api('/api/unpair', { peerId }); }
+async function unpair(peerId) { await api('/api/unpair', { peerId }); showToast('已取消配对'); }
 async function cancelTx(transferId) { await api('/api/transfer/cancel', { transferId }); }
 async function revealPath(path) { await api('/api/reveal', { path }); }
+
+async function toggleLogs() {
+  logsVisible = !logsVisible;
+  const box = document.getElementById('logBox');
+  box.style.display = logsVisible ? 'block' : 'none';
+  if (logsVisible) {
+    try {
+      const res = await api('/api/logs');
+      box.textContent = res.logs || '(暂无日志)';
+      box.scrollTop = box.scrollHeight;
+    } catch (e) {
+      box.textContent = '读取失败：' + e.message;
+    }
+  }
+}
 
 function pickFilesForPeer(peerId) {
   uploadPeerId = peerId;
@@ -583,17 +882,33 @@ function pickFilesForPeer(peerId) {
   picker.value = '';
   picker.click();
 }
-document.getElementById('hiddenFilePicker').addEventListener('change', async (e) => {
-  const files = e.target.files;
-  if (!files || !files.length || !uploadPeerId) return;
+async function sendFileList(peerId, files) {
+  if (!files || !files.length || !peerId) return;
   const fd = new FormData();
   for (const f of files) fd.append('files', f, f.name);
-  await fetch('/api/upload?peerId=' + encodeURIComponent(uploadPeerId) + '&token=' + encodeURIComponent(TOKEN), {
+  showToast(`正在发送 ${files.length} 个文件...`);
+  await fetch('/api/upload?peerId=' + encodeURIComponent(peerId) + '&token=' + encodeURIComponent(TOKEN), {
     method: 'POST', body: fd
   });
+}
+document.getElementById('hiddenFilePicker').addEventListener('change', async (e) => {
+  await sendFileList(uploadPeerId, e.target.files);
 });
 
-// Connect SSE stream
+function onPeerDragOver(ev, el) { ev.preventDefault(); el.classList.add('drop-over'); }
+function onPeerDragLeave(el) { el.classList.remove('drop-over'); }
+async function onPeerDrop(ev, el, peerId) {
+  ev.preventDefault();
+  el.classList.remove('drop-over');
+  if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length > 0) {
+    await sendFileList(peerId, ev.dataTransfer.files);
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeOutgoingModal();
+});
+
 function connectSSE() {
   const es = new EventSource('/api/events?token=' + encodeURIComponent(TOKEN));
   es.onmessage = (ev) => {

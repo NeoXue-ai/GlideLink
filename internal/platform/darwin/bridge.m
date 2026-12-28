@@ -926,7 +926,7 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
 // Menu Bar Icon & Embedded WKWebView Control Panel
 // ============================================================================
 
-@interface GLStatusController : NSObject <NSWindowDelegate, WKUIDelegate>
+@interface GLStatusController : NSObject <NSApplicationDelegate, NSWindowDelegate, WKUIDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSWindow *panelWindow;
 @property (nonatomic, strong) WKWebView *webView;
@@ -937,12 +937,41 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
 - (void)updateBadge:(int)connectedCount transferring:(BOOL)transferring;
 @end
 
+static NSImage *createMenuBarIcon(void) {
+    NSSize sz = NSMakeSize(18, 18);
+    NSImage *img = [NSImage imageWithSize:sz flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        [[NSColor labelColor] setStroke];
+        NSBezierPath *p = [NSBezierPath bezierPath];
+        p.lineWidth = 1.75;
+        p.lineCapStyle = NSLineCapStyleRound;
+        p.lineJoinStyle = NSLineJoinStyleRound;
+        // Top right-pointing arrow
+        [p moveToPoint:NSMakePoint(2.5, 12.2)];
+        [p lineToPoint:NSMakePoint(15.2, 12.2)];
+        [p moveToPoint:NSMakePoint(11.6, 15.4)];
+        [p lineToPoint:NSMakePoint(15.4, 12.2)];
+        [p lineToPoint:NSMakePoint(11.6, 9.0)];
+        // Bottom left-pointing arrow
+        [p moveToPoint:NSMakePoint(15.5, 5.8)];
+        [p lineToPoint:NSMakePoint(2.8, 5.8)];
+        [p moveToPoint:NSMakePoint(6.4, 9.0)];
+        [p lineToPoint:NSMakePoint(2.6, 5.8)];
+        [p lineToPoint:NSMakePoint(6.4, 2.6)];
+        [p stroke];
+        return YES;
+    }];
+    img.template = YES;
+    return img;
+}
+
 @implementation GLStatusController
 
 - (instancetype)initWithURL:(NSString *)urlStr {
     self = [super init];
     if (self) {
-        // Minimal main menu so Cmd+C/V/X/A work inside WKWebView inputs
+        [NSApp setDelegate:self];
+
+        // Minimal main menu so Cmd+C/V/X/A/W/Q work cleanly inside WKWebView
         NSMenu *mainMenu = [[NSMenu alloc] init];
         NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
         NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
@@ -956,23 +985,29 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
 
         self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
         NSStatusBarButton *btn = self.statusItem.button;
-        btn.title = @"⇄";
-        btn.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+        btn.image = createMenuBarIcon();
+        btn.imagePosition = NSImageLeft;
+        btn.title = @"";
+        btn.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
         btn.toolTip = @"GlideLink — 无缝跨屏鼠键与文件互联";
         btn.target = self;
         btn.action = @selector(handleStatusClick:);
         [btn sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
 
-        // Control Panel Window hosting WKWebView
-        NSRect panelRect = NSMakeRect(0, 0, 430, 640);
+        // Native dark-glass Control Panel Window hosting WKWebView
+        NSRect panelRect = NSMakeRect(0, 0, 444, 672);
         self.panelWindow = [[NSWindow alloc] initWithContentRect:panelRect
-                                                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
+                                                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView
                                                          backing:NSBackingStoreBuffered
                                                            defer:NO];
         self.panelWindow.title = @"GlideLink";
+        self.panelWindow.titleVisibility = NSWindowTitleHidden;
         self.panelWindow.titlebarAppearsTransparent = YES;
         self.panelWindow.movableByWindowBackground = YES;
+        self.panelWindow.backgroundColor = [NSColor colorWithRed:0.043 green:0.055 blue:0.086 alpha:1.0];
+        self.panelWindow.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         self.panelWindow.level = NSFloatingWindowLevel;
+        self.panelWindow.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
         self.panelWindow.releasedWhenClosed = NO;
         self.panelWindow.delegate = self;
 
@@ -980,6 +1015,7 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
         self.webView = [[WKWebView alloc] initWithFrame:panelRect configuration:wcfg];
         self.webView.UIDelegate = self;
         self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [self.webView setValue:@NO forKey:@"drawsBackground"];
         [self.panelWindow.contentView addSubview:self.webView];
 
         if (urlStr.length > 0) {
@@ -990,6 +1026,11 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
         }
     }
     return self;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    [self showPanel];
+    return YES;
 }
 
 // Enable native <input type="file"> inside WKWebView
@@ -1030,7 +1071,7 @@ completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler
 }
 
 - (void)togglePanel {
-    if (self.panelWindow.isVisible) {
+    if (self.panelWindow.isVisible && self.panelWindow.isKeyWindow) {
         [self.panelWindow orderOut:nil];
     } else {
         [self showPanel];
@@ -1042,22 +1083,23 @@ completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler
     if (scr) {
         NSRect sf = scr.visibleFrame;
         NSRect wf = self.panelWindow.frame;
-        CGFloat x = sf.origin.x + sf.size.width - wf.size.width - 16.0;
-        CGFloat y = sf.origin.y + sf.size.height - wf.size.height - 12.0;
+        CGFloat x = sf.origin.x + sf.size.width - wf.size.width - 18.0;
+        CGFloat y = sf.origin.y + sf.size.height - wf.size.height - 14.0;
         [self.panelWindow setFrameOrigin:NSMakePoint(x, y)];
     }
     [NSApp activateIgnoringOtherApps:YES];
+    [self.panelWindow orderFrontRegardless];
     [self.panelWindow makeKeyAndOrderFront:nil];
 }
 
 - (void)updateBadge:(int)connectedCount transferring:(BOOL)transferring {
     NSStatusBarButton *btn = self.statusItem.button;
     if (transferring) {
-        btn.title = @"⇄ ↑↓";
+        btn.title = @" ↑↓";
     } else if (connectedCount > 0) {
-        btn.title = [NSString stringWithFormat:@"⇄ %d", connectedCount];
+        btn.title = [NSString stringWithFormat:@" %d", connectedCount];
     } else {
-        btn.title = @"⇄";
+        btn.title = @"";
     }
 }
 

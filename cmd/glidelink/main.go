@@ -4,11 +4,15 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/NeoXue-ai/GlideLink/internal/app"
 	"github.com/NeoXue-ai/GlideLink/internal/discovery"
@@ -60,6 +64,46 @@ func setupLogFile(dataDir string) *os.File {
 	return f
 }
 
+// tryFocusExistingInstance checks if GlideLink is already running for dataDir.
+// If so, it asks the existing instance to open & focus its Control Panel (when !background) and returns true.
+func tryFocusExistingInstance(dataDir string, background bool) bool {
+	if dataDir == "" {
+		dir, err := identity.DefaultDataDir()
+		if err != nil {
+			return false
+		}
+		dataDir = dir
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "panel.lock"))
+	if err != nil {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(string(raw)))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	tok := u.Query().Get("token")
+	if tok == "" {
+		return false
+	}
+	endpoint := "http://" + u.Host + "/api/state"
+	if !background {
+		endpoint = "http://" + u.Host + "/api/focus"
+	}
+	req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("X-GlideLink-Token", tok)
+	client := &http.Client{Timeout: 600 * time.Millisecond}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
 func main() {
 	background := flag.Bool("background", false, "start silently in menu bar / system tray without opening the control panel")
 	dataDir := flag.String("data-dir", "", "override config/certificate directory")
@@ -67,6 +111,10 @@ func main() {
 	dataPort := flag.Int("data-port", transport.DefaultDataPort, "TLS bulk file TCP port")
 	discPort := flag.Int("discovery-port", discovery.DefaultDiscoveryPort, "LAN discovery UDP port")
 	flag.Parse()
+
+	if tryFocusExistingInstance(*dataDir, *background) {
+		return
+	}
 
 	if lf := setupLogFile(*dataDir); lf != nil {
 		defer lf.Close()

@@ -55,13 +55,15 @@ type Driver struct {
 	cachedW atomic.Int32
 	cachedH atomic.Int32
 
-	trayHwnd    uintptr
-	captureHwnd uintptr
-	fxHwnd      uintptr
-	portalHwnd  uintptr
-	cardHwnd    uintptr
-	mouseHook   uintptr
-	kbdHook     uintptr
+	trayHwnd          uintptr
+	captureHwnd       uintptr
+	fxHwnd            uintptr
+	portalHwnd        uintptr
+	cardHwnd          uintptr
+	mouseHook         uintptr
+	kbdHook           uintptr
+	msgTaskbarCreated uint32
+	lastTrayTip       string
 
 	activePortalEdge identity.Edge
 	pendingPortal    atomic.Int32 // 0=none, 1=L, 2=R, 3=T, 4=B
@@ -429,7 +431,7 @@ func (d *Driver) OpenControlPanel() {
 		`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
 	}
 	for _, ep := range edgePaths {
-		cmd := exec.Command(ep, "--app="+d.uiURL, "--window-size=440,660")
+		cmd := exec.Command(ep, "--app="+d.uiURL, "--window-size=460,700")
 		if err := cmd.Start(); err == nil {
 			return
 		}
@@ -484,6 +486,9 @@ func (d *Driver) UpdateTrayStatus(connectedCount int, activeTransfers []transfer
 // --- Win32 Windows, Tray & Low-Level Hook Implementation ---
 
 func (d *Driver) createWindows(hInst uintptr) {
+	tcm, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(utf16Ptr("TaskbarCreated"))))
+	d.msgTaskbarCreated = uint32(tcm)
+
 	trayClass := utf16Ptr("GlideLinkTrayWnd")
 	wcTray := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
@@ -577,6 +582,7 @@ func (d *Driver) installHooks(hInst uintptr) {
 }
 
 func (d *Driver) addTrayIcon(tip string) {
+	d.lastTrayTip = tip
 	hIcon := createGlideLinkTrayIcon()
 	var nid notifyIconDataW
 	nid.CbSize = uint32(unsafe.Sizeof(nid))
@@ -590,6 +596,7 @@ func (d *Driver) addTrayIcon(tip string) {
 }
 
 func (d *Driver) modifyTrayTip(tip string) {
+	d.lastTrayTip = tip
 	var nid notifyIconDataW
 	nid.CbSize = uint32(unsafe.Sizeof(nid))
 	nid.Hwnd = d.trayHwnd
@@ -633,6 +640,14 @@ func captureWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintpt
 
 func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	d := globalDriver
+	if d != nil && d.msgTaskbarCreated != 0 && message == d.msgTaskbarCreated {
+		tip := d.lastTrayTip
+		if tip == "" {
+			tip = "GlideLink — 同 Wi-Fi 无缝鼠键与文件互联"
+		}
+		d.addTrayIcon(tip)
+		return 0
+	}
 	switch message {
 	case wmAppCaptureState:
 		if wParam == 1 {
