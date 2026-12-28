@@ -1,0 +1,1077 @@
+#import "bridge.h"
+
+#import <Cocoa/Cocoa.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <WebKit/WebKit.h>
+
+static const int64_t GL_MAGIC_TAG = 0x474C4944; // 'GLID'
+
+static int gLinkedEdges = 0;
+static volatile bool gCapturing = false;
+static volatile bool gControlled = false;
+static volatile bool gLeftMouseDown = false;
+static CGEventFlags gLastFlags = 0;
+
+static CFMachPortRef gEventTap = NULL;
+static CFRunLoopSourceRef gTapSource = NULL;
+static NSString *gUIURL = nil;
+static NSInteger gLastClipChangeCount = -1;
+static NSInteger gIgnoreClipChangeCount = -1;
+
+// Forward declarations
+@class GLStatusController;
+@class GLEdgePortalWindow;
+@class GLFloatingCardPanel;
+
+static GLStatusController *gStatusCtrl = nil;
+static GLEdgePortalWindow *gPortalWin = nil;
+static GLFloatingCardPanel *gCardPanel = nil;
+
+static uint16_t cgFlagsToModMask(CGEventFlags flags) {
+    uint16_t m = 0;
+    if (flags & kCGEventFlagMaskShift)     m |= (1 << 0);
+    if (flags & kCGEventFlagMaskControl)   m |= (1 << 1);
+    if (flags & kCGEventFlagMaskAlternate) m |= (1 << 2);
+    if (flags & kCGEventFlagMaskCommand)   m |= (1 << 3);
+    return m;
+}
+
+static CGEventFlags modMaskToCGFlags(uint16_t m) {
+    CGEventFlags f = 0;
+    if (m & (1 << 0)) f |= kCGEventFlagMaskShift;
+    if (m & (1 << 1)) f |= kCGEventFlagMaskControl;
+    if (m & (1 << 2)) f |= kCGEventFlagMaskAlternate;
+    if (m & (1 << 3)) f |= kCGEventFlagMaskCommand;
+    return f;
+}
+
+static CGRect mainDisplayBounds(void) {
+    return CGDisplayBounds(CGMainDisplayID());
+}
+
+static float clamp01f(float v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+// ============================================================================
+// Native Edge Drop Portal Window (Legal Cocoa NSDraggingDestination -> ZERO sandbox -21 errors!)
+// ============================================================================
+
+@interface GLEdgePortalView : NSView <NSDraggingDestination>
+@property (nonatomic, assign) int edgeBit;
+@property (nonatomic, assign) BOOL highlighted;
+@end
+
+@implementation GLEdgePortalView
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    }
+    return self;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect b = self.bounds;
+    NSColor *bg = self.highlighted
+        ? [NSColor colorWithRed:0.25 green:0.55 blue:1.0 alpha:0.88]
+        : [NSColor colorWithRed:0.16 green:0.44 blue:0.95 alpha:0.58];
+    [bg setFill];
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 2, 2) xRadius:12 yRadius:12];
+    [path fill];
+
+    [[NSColor colorWithWhite:1.0 alpha:0.9] setStroke];
+    [path setLineWidth:1.5];
+    [path stroke];
+
+    NSString *label = self.highlighted ? @"松\n手\n传\n输" : @"拖\n到\n此\n处";
+    if (self.edgeBit == GL_EDGE_TOP || self.edgeBit == GL_EDGE_BOTTOM) {
+        label = self.highlighted ? @"松手传输到对面设备" : @"拖到边缘传给对面设备";
+    }
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.alignment = NSTextAlignmentCenter;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSParagraphStyleAttributeName: ps
+    };
+    NSSize sz = [label sizeWithAttributes:attrs];
+    NSRect textRect = NSMakeRect((b.size.width - sz.width) / 2.0, (b.size.height - sz.height) / 2.0, sz.width, sz.height);
+    [label drawInRect:textRect withAttributes:attrs];
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    self.highlighted = YES;
+    [self setNeedsDisplay:YES];
+    return NSDragOperationCopy;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    self.highlighted = NO;
+    [self setNeedsDisplay:YES];
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    return YES;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSPasteboard *pb = [sender draggingPasteboard];
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSURL *u in urls) {
+        if (u.isFileURL && u.path.length > 0) {
+            [paths addObject:u.path];
+        }
+    }
+    self.highlighted = NO;
+    [self setNeedsDisplay:YES];
+    [self.window orderOut:nil];
+
+    if (paths.count == 0) {
+        return NO;
+    }
+
+    NSPoint loc = [NSEvent mouseLocation];
+    CGRect scr = mainDisplayBounds();
+    float normPos = 0.5f;
+    if (self.edgeBit == GL_EDGE_LEFT || self.edgeBit == GL_EDGE_RIGHT) {
+        // Cocoa Y is bottom-up; convert to top-down normalized 0..1
+        float topDownY = (float)(scr.size.height - loc.y);
+        normPos = clamp01f(topDownY / (float)scr.size.height);
+    } else {
+        normPos = clamp01f((float)loc.x / (float)scr.size.width);
+    }
+
+    NSString *joined = [paths componentsJoinedByString:@"\n"];
+    int edge = self.edgeBit;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        goDarwinEdgeFilesDropped(edge, normPos, (char *)joined.UTF8String);
+    });
+    return YES;
+}
+
+@end
+
+@interface GLEdgePortalWindow : NSPanel
+@property (nonatomic, strong) GLEdgePortalView *portalView;
+@property (nonatomic, assign) int activeEdge;
+- (void)showOnEdge:(int)edgeBit;
+@end
+
+@implementation GLEdgePortalWindow
+
+- (instancetype)init {
+    self = [super initWithContentRect:NSMakeRect(0, 0, 56, 260)
+                            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                              backing:NSBackingStoreBuffered
+                                defer:NO];
+    if (self) {
+        self.opaque = NO;
+        self.backgroundColor = [NSColor clearColor];
+        self.level = NSStatusWindowLevel + 1;
+        self.hasShadow = YES;
+        self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        self.portalView = [[GLEdgePortalView alloc] initWithFrame:self.contentView.bounds];
+        self.portalView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [self.contentView addSubview:self.portalView];
+    }
+    return self;
+}
+
+- (void)showOnEdge:(int)edgeBit {
+    NSScreen *scr = [NSScreen mainScreen];
+    if (!scr) return;
+    NSRect f = scr.frame;
+    NSRect target;
+    CGFloat barThick = 58.0;
+    CGFloat barLen = 280.0;
+    if (edgeBit == GL_EDGE_RIGHT) {
+        target = NSMakeRect(f.origin.x + f.size.width - barThick, f.origin.y + (f.size.height - barLen) / 2.0, barThick, barLen);
+    } else if (edgeBit == GL_EDGE_LEFT) {
+        target = NSMakeRect(f.origin.x, f.origin.y + (f.size.height - barLen) / 2.0, barThick, barLen);
+    } else if (edgeBit == GL_EDGE_TOP) {
+        target = NSMakeRect(f.origin.x + (f.size.width - barLen) / 2.0, f.origin.y + f.size.height - barThick - 24.0, barLen, barThick);
+    } else {
+        target = NSMakeRect(f.origin.x + (f.size.width - barLen) / 2.0, f.origin.y, barLen, barThick);
+    }
+    self.activeEdge = edgeBit;
+    self.portalView.edgeBit = edgeBit;
+    [self setFrame:target display:YES];
+    [self.portalView setNeedsDisplay:YES];
+    [self orderFrontRegardless];
+}
+
+@end
+
+// ============================================================================
+// Cursor-Adjacent Floating File Pill (NSPanel + NSDraggingSource for instant drag-out!)
+// ============================================================================
+
+@interface GLFloatingCardContentView : NSView <NSDraggingSource>
+@property (nonatomic, strong) NSArray<NSURL *> *fileURLs;
+@property (nonatomic, copy) NSString *titleText;
+@property (nonatomic, copy) NSString *subtitleText;
+@property (nonatomic, assign) float progress;
+@property (nonatomic, assign) BOOL completed;
+@property (nonatomic, assign) BOOL failed;
+@property (nonatomic, assign) NSPoint mouseDownPoint;
+@property (nonatomic, copy) void (^onHoverChange)(BOOL hovering);
+@property (nonatomic, copy) void (^onReveal)(void);
+@property (nonatomic, copy) void (^onDismiss)(void);
+@end
+
+@implementation GLFloatingCardContentView {
+    NSTrackingArea *_trackingArea;
+    NSButton *_revealBtn;
+    NSButton *_closeBtn;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 14.0;
+        self.layer.masksToBounds = YES;
+
+        _revealBtn = [NSButton buttonWithTitle:@"显示" target:self action:@selector(handleReveal)];
+        _revealBtn.bezelStyle = NSBezelStyleRounded;
+        _revealBtn.frame = NSMakeRect(frame.size.width - 104, 10, 52, 24);
+        _revealBtn.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+        [self addSubview:_revealBtn];
+
+        _closeBtn = [NSButton buttonWithTitle:@"✕" target:self action:@selector(handleDismiss)];
+        _closeBtn.bezelStyle = NSBezelStyleRounded;
+        _closeBtn.frame = NSMakeRect(frame.size.width - 46, 10, 34, 24);
+        _closeBtn.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+        [self addSubview:_closeBtn];
+    }
+    return self;
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+    }
+    _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                 options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways
+                                                   owner:self
+                                                userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    if (self.onHoverChange) self.onHoverChange(YES);
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    if (self.onHoverChange) self.onHoverChange(NO);
+}
+
+- (void)handleReveal {
+    if (self.onReveal) self.onReveal();
+}
+
+- (void)handleDismiss {
+    if (self.onDismiss) self.onDismiss();
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    self.mouseDownPoint = [self convertPoint:event.locationInWindow fromView:nil];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (!self.completed || self.fileURLs.count == 0) return;
+    NSPoint cur = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat dist = hypot(cur.x - self.mouseDownPoint.x, cur.y - self.mouseDownPoint.y);
+    if (dist < 4.0) return;
+
+    NSMutableArray<NSDraggingItem *> *items = [NSMutableArray array];
+    for (NSURL *u in self.fileURLs) {
+        NSDraggingItem *di = [[NSDraggingItem alloc] initWithPasteboardWriter:u];
+        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:u.path];
+        icon.size = NSMakeSize(48, 48);
+        [di setDraggingFrame:NSMakeRect(cur.x - 24, cur.y - 24, 48, 48) contents:icon];
+        [items addObject:di];
+    }
+    [self beginDraggingSessionWithItems:items event:event source:self];
+}
+
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    return NSDragOperationCopy | NSDragOperationMove;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect b = self.bounds;
+    [[NSColor colorWithRed:0.10 green:0.11 blue:0.14 alpha:0.94] setFill];
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:14 yRadius:14];
+    [bg fill];
+
+    NSColor *border = self.failed
+        ? [NSColor colorWithRed:0.95 green:0.32 blue:0.32 alpha:0.7]
+        : (self.completed
+            ? [NSColor colorWithRed:0.20 green:0.78 blue:0.55 alpha:0.75]
+            : [NSColor colorWithRed:0.30 green:0.60 blue:1.0 alpha:0.75]);
+    [border setStroke];
+    [bg setLineWidth:1.2];
+    [bg stroke];
+
+    NSDictionary *titleAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor whiteColor]
+    };
+    NSDictionary *subAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:11 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.78 alpha:1.0]
+    };
+
+    NSString *title = self.titleText ?: @"GlideLink";
+    NSString *sub = self.subtitleText ?: @"";
+    [title drawInRect:NSMakeRect(14, b.size.height - 28, b.size.width - 28, 20) withAttributes:titleAttrs];
+    [sub drawInRect:NSMakeRect(14, b.size.height - 48, b.size.width - 124, 18) withAttributes:subAttrs];
+
+    if (!self.completed && !self.failed) {
+        NSRect track = NSMakeRect(14, 14, b.size.width - 128, 6);
+        [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:track xRadius:3 yRadius:3] fill];
+        CGFloat fillW = track.size.width * clamp01f(self.progress);
+        if (fillW > 2) {
+            [[NSColor colorWithRed:0.30 green:0.62 blue:1.0 alpha:1.0] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(track.origin.x, track.origin.y, fillW, 6) xRadius:3 yRadius:3] fill];
+        }
+    }
+    _revealBtn.hidden = !(self.completed && self.fileURLs.count > 0);
+}
+
+@end
+
+@interface GLFloatingCardPanel : NSPanel
+@property (nonatomic, strong) GLFloatingCardContentView *cardView;
+@property (nonatomic, strong) NSTimer *autoHideTimer;
+@property (nonatomic, assign) BOOL hovering;
+@end
+
+@implementation GLFloatingCardPanel
+
+- (instancetype)init {
+    NSRect frame = NSMakeRect(0, 0, 320, 76);
+    self = [super initWithContentRect:frame
+                            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                              backing:NSBackingStoreBuffered
+                                defer:NO];
+    if (self) {
+        self.opaque = NO;
+        self.backgroundColor = [NSColor clearColor];
+        self.level = NSFloatingWindowLevel;
+        self.hasShadow = YES;
+        self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+        __weak typeof(self) weakSelf = self;
+        self.cardView = [[GLFloatingCardContentView alloc] initWithFrame:NSMakeRect(0, 0, 320, 76)];
+        self.cardView.onHoverChange = ^(BOOL h) {
+            weakSelf.hovering = h;
+            if (h) {
+                [weakSelf.autoHideTimer invalidate];
+                weakSelf.autoHideTimer = nil;
+            } else if (weakSelf.cardView.completed || weakSelf.cardView.failed) {
+                [weakSelf scheduleHideAfter:5.0];
+            }
+        };
+        self.cardView.onReveal = ^{
+            if (weakSelf.cardView.fileURLs.count > 0) {
+                [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:weakSelf.cardView.fileURLs];
+            }
+            [weakSelf orderOut:nil];
+        };
+        self.cardView.onDismiss = ^{
+            [weakSelf orderOut:nil];
+        };
+        [self.contentView addSubview:self.cardView];
+    }
+    return self;
+}
+
+- (void)scheduleHideAfter:(NSTimeInterval)seconds {
+    [self.autoHideTimer invalidate];
+    self.autoHideTimer = [NSTimer scheduledTimerWithTimeInterval:seconds repeats:NO block:^(NSTimer * _Nonnull timer) {
+        if (!self.hovering) {
+            [self orderOut:nil];
+        }
+    }];
+}
+
+@end
+
+// ============================================================================
+// Menu Bar Icon & Embedded WKWebView Control Panel
+// ============================================================================
+
+@interface GLStatusController : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSPanel *panelWindow;
+@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) NSTimer *clipTimer;
+@property (nonatomic, strong) NSTimer *permTimer;
+- (void)togglePanel;
+- (void)showPanel;
+- (void)updateBadge:(int)connectedCount transferring:(BOOL)transferring;
+@end
+
+@implementation GLStatusController
+
+- (instancetype)initWithURL:(NSString *)urlStr {
+    self = [super init];
+    if (self) {
+        self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+        NSStatusBarButton *btn = self.statusItem.button;
+        btn.title = @"⇄";
+        btn.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+        btn.toolTip = @"GlideLink — 无缝跨屏鼠键与文件互联";
+        btn.target = self;
+        btn.action = @selector(handleStatusClick:);
+        [btn sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
+
+        // Control Panel Window hosting WKWebView
+        NSRect panelRect = NSMakeRect(0, 0, 420, 620);
+        self.panelWindow = [[NSPanel alloc] initWithContentRect:panelRect
+                                                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskUtilityWindow
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO];
+        self.panelWindow.title = @"GlideLink";
+        self.panelWindow.titlebarAppearsTransparent = YES;
+        self.panelWindow.movableByWindowBackground = YES;
+        self.panelWindow.level = NSFloatingWindowLevel;
+        self.panelWindow.releasedWhenClosed = NO;
+        self.panelWindow.delegate = self;
+
+        WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
+        self.webView = [[WKWebView alloc] initWithFrame:panelRect configuration:wcfg];
+        self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [self.panelWindow.contentView addSubview:self.webView];
+
+        if (urlStr.length > 0) {
+            NSURL *u = [NSURL URLWithString:urlStr];
+            if (u) {
+                [self.webView loadRequest:[NSURLRequest requestWithURL:u]];
+            }
+        }
+    }
+    return self;
+}
+
+- (void)handleStatusClick:(id)sender {
+    NSEvent *ev = [NSApp currentEvent];
+    if (ev && ev.type == NSEventTypeRightMouseUp) {
+        NSMenu *menu = [[NSMenu alloc] init];
+        [menu addItemWithTitle:@"打开控制面板" action:@selector(showPanel) keyEquivalent:@""].target = self;
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:@"退出 GlideLink" action:@selector(handleQuit) keyEquivalent:@"q"].target = self;
+        self.statusItem.menu = menu;
+        [self.statusItem.button performClick:nil];
+        self.statusItem.menu = nil;
+        return;
+    }
+    [self togglePanel];
+}
+
+- (void)handleQuit {
+    goDarwinQuitRequested();
+}
+
+- (void)togglePanel {
+    if (self.panelWindow.isVisible) {
+        [self.panelWindow orderOut:nil];
+    } else {
+        [self showPanel];
+    }
+}
+
+- (void)showPanel {
+    NSScreen *scr = [NSScreen mainScreen];
+    if (scr) {
+        NSRect sf = scr.visibleFrame;
+        NSRect wf = self.panelWindow.frame;
+        CGFloat x = sf.origin.x + sf.size.width - wf.size.width - 16.0;
+        CGFloat y = sf.origin.y + sf.size.height - wf.size.height - 12.0;
+        [self.panelWindow setFrameOrigin:NSMakePoint(x, y)];
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.panelWindow makeKeyAndOrderFront:nil];
+}
+
+- (void)updateBadge:(int)connectedCount transferring:(BOOL)transferring {
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (transferring) {
+        btn.title = @"⇄ ↑↓";
+    } else if (connectedCount > 0) {
+        btn.title = [NSString stringWithFormat:@"⇄ %d", connectedCount];
+    } else {
+        btn.title = @"⇄";
+    }
+}
+
+@end
+
+// ============================================================================
+// CGEventTap: Low-Latency Mouse/Keyboard Capture, Edge Detection & Physical Reclaim
+// ============================================================================
+
+static void handleModifierFlagDiff(CGEventFlags cur, CGEventFlags prev, CGEventFlags mask, uint16_t macKeyCode, uint16_t mods) {
+    bool nowDown = (cur & mask) != 0;
+    bool wasDown = (prev & mask) != 0;
+    if (nowDown != wasDown) {
+        goDarwinCapturedKey(macKeyCode, nowDown ? 1 : 0, mods);
+    }
+}
+
+static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (gEventTap) {
+            CGEventTapEnable(gEventTap, true);
+        }
+        return event;
+    }
+
+    // Pass through our own injected events untouched (ZERO feedback loops!)
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == GL_MAGIC_TAG) {
+        return event;
+    }
+
+    if (type == kCGEventLeftMouseDown) gLeftMouseDown = true;
+    if (type == kCGEventLeftMouseUp) {
+        gLeftMouseDown = false;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gPortalWin && gPortalWin.isVisible) {
+                [gPortalWin orderOut:nil];
+            }
+        });
+    }
+
+    // While controlled by a remote peer: real physical activity immediately reclaims control!
+    if (gControlled) {
+        bool physical = false;
+        if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged) {
+            int64_t dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+            int64_t dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+            if (llabs(dx) + llabs(dy) > 4) physical = true;
+        } else if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventKeyDown) {
+            physical = true;
+        }
+        if (physical) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                goDarwinPhysicalActivity();
+            });
+        }
+        return event;
+    }
+
+    // While controlling a remote peer: capture and stream all mouse/key events
+    if (gCapturing) {
+        if (type == kCGEventKeyDown) {
+            uint16_t kc = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            CGEventFlags fl = CGEventGetFlags(event);
+            // Emergency escape: Ctrl + Option + Shift + Esc (0x35)
+            if (kc == 0x35 && (fl & kCGEventFlagMaskControl) && (fl & kCGEventFlagMaskAlternate) && (fl & kCGEventFlagMaskShift)) {
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                    goDarwinEmergencyEscape();
+                });
+                return NULL;
+            }
+            goDarwinCapturedKey(kc, 1, cgFlagsToModMask(fl));
+            return NULL;
+        }
+        if (type == kCGEventKeyUp) {
+            uint16_t kc = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            uint16_t mods = cgFlagsToModMask(CGEventGetFlags(event));
+            goDarwinCapturedKey(kc, 0, mods);
+            return NULL;
+        }
+        if (type == kCGEventFlagsChanged) {
+            CGEventFlags cur = CGEventGetFlags(event);
+            CGEventFlags prev = gLastFlags;
+            gLastFlags = cur;
+            uint16_t mods = cgFlagsToModMask(cur);
+            handleModifierFlagDiff(cur, prev, kCGEventFlagMaskShift,     0x38, mods);
+            handleModifierFlagDiff(cur, prev, kCGEventFlagMaskControl,   0x3B, mods);
+            handleModifierFlagDiff(cur, prev, kCGEventFlagMaskAlternate, 0x3A, mods);
+            handleModifierFlagDiff(cur, prev, kCGEventFlagMaskCommand,   0x37, mods);
+            return NULL;
+        }
+        if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged) {
+            int16_t dx = (int16_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+            int16_t dy = (int16_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+            if (dx != 0 || dy != 0) {
+                goDarwinCapturedMouseRel(dx, dy);
+            }
+            return NULL;
+        }
+        if (type == kCGEventLeftMouseDown)  { goDarwinCapturedMouseButton(1, 1); return NULL; }
+        if (type == kCGEventLeftMouseUp)    { goDarwinCapturedMouseButton(1, 0); return NULL; }
+        if (type == kCGEventRightMouseDown) { goDarwinCapturedMouseButton(2, 1); return NULL; }
+        if (type == kCGEventRightMouseUp)   { goDarwinCapturedMouseButton(2, 0); return NULL; }
+        if (type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp) {
+            int64_t btnNum = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
+            uint8_t mapped = (btnNum == 2) ? 3 : (btnNum == 3 ? 4 : 5);
+            goDarwinCapturedMouseButton(mapped, type == kCGEventOtherMouseDown ? 1 : 0);
+            return NULL;
+        }
+        if (type == kCGEventScrollWheel) {
+            int16_t dy = (int16_t)CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1);
+            int16_t dx = (int16_t)CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2);
+            if (dx == 0 && dy == 0) {
+                dy = (int16_t)(CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1) * 15);
+                dx = (int16_t)(CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2) * 15);
+            }
+            if (dx != 0 || dy != 0) {
+                goDarwinCapturedMouseWheel(dx, dy);
+            }
+            return NULL;
+        }
+        return event;
+    }
+
+    // Local mode: monitor linked edges for either (a) edge drag portal or (b) smooth cursor transition
+    if (gLinkedEdges != 0 && (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged)) {
+        CGPoint pt = CGEventGetLocation(event);
+        CGRect scr = mainDisplayBounds();
+
+        if (gLeftMouseDown || type == kCGEventLeftMouseDragged) {
+            // Near a linked edge while dragging -> show native NSDraggingDestination edge portal!
+            int nearEdge = 0;
+            CGFloat margin = 32.0;
+            if ((gLinkedEdges & GL_EDGE_RIGHT)  && pt.x >= scr.origin.x + scr.size.width - margin)  nearEdge = GL_EDGE_RIGHT;
+            else if ((gLinkedEdges & GL_EDGE_LEFT)   && pt.x <= scr.origin.x + margin)              nearEdge = GL_EDGE_LEFT;
+            else if ((gLinkedEdges & GL_EDGE_TOP)    && pt.y <= scr.origin.y + margin)              nearEdge = GL_EDGE_TOP;
+            else if ((gLinkedEdges & GL_EDGE_BOTTOM) && pt.y >= scr.origin.y + scr.size.height - margin) nearEdge = GL_EDGE_BOTTOM;
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (nearEdge != 0) {
+                    if (!gPortalWin.isVisible || gPortalWin.activeEdge != nearEdge) {
+                        [gPortalWin showOnEdge:nearEdge];
+                    }
+                } else if (gPortalWin && gPortalWin.isVisible && !gPortalWin.portalView.highlighted) {
+                    [gPortalWin orderOut:nil];
+                }
+            });
+            return event;
+        }
+
+        // Normal cursor move hitting linked screen edge -> transition to remote peer!
+        int hitEdge = 0;
+        float normPos = 0.5f;
+        if ((gLinkedEdges & GL_EDGE_RIGHT) && pt.x >= scr.origin.x + scr.size.width - 2.0) {
+            hitEdge = GL_EDGE_RIGHT;
+            normPos = clamp01f((float)((pt.y - scr.origin.y) / scr.size.height));
+        } else if ((gLinkedEdges & GL_EDGE_LEFT) && pt.x <= scr.origin.x + 1.0) {
+            hitEdge = GL_EDGE_LEFT;
+            normPos = clamp01f((float)((pt.y - scr.origin.y) / scr.size.height));
+        } else if ((gLinkedEdges & GL_EDGE_TOP) && pt.y <= scr.origin.y + 1.0) {
+            hitEdge = GL_EDGE_TOP;
+            normPos = clamp01f((float)((pt.x - scr.origin.x) / scr.size.width));
+        } else if ((gLinkedEdges & GL_EDGE_BOTTOM) && pt.y >= scr.origin.y + scr.size.height - 2.0) {
+            hitEdge = GL_EDGE_BOTTOM;
+            normPos = clamp01f((float)((pt.x - scr.origin.x) / scr.size.width));
+        }
+
+        if (hitEdge != 0) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                goDarwinEdgeHit(hitEdge, normPos);
+            });
+        }
+    }
+
+    return event;
+}
+
+static void tryInstallEventTap(void) {
+    if (gEventTap != NULL) return;
+    if (!AXIsProcessTrusted()) return;
+
+    CGEventMask mask =
+        CGEventMaskBit(kCGEventMouseMoved) |
+        CGEventMaskBit(kCGEventLeftMouseDown) |
+        CGEventMaskBit(kCGEventLeftMouseUp) |
+        CGEventMaskBit(kCGEventLeftMouseDragged) |
+        CGEventMaskBit(kCGEventRightMouseDown) |
+        CGEventMaskBit(kCGEventRightMouseUp) |
+        CGEventMaskBit(kCGEventRightMouseDragged) |
+        CGEventMaskBit(kCGEventOtherMouseDown) |
+        CGEventMaskBit(kCGEventOtherMouseUp) |
+        CGEventMaskBit(kCGEventOtherMouseDragged) |
+        CGEventMaskBit(kCGEventScrollWheel) |
+        CGEventMaskBit(kCGEventKeyDown) |
+        CGEventMaskBit(kCGEventKeyUp) |
+        CGEventMaskBit(kCGEventFlagsChanged);
+
+    gEventTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, glEventTapCallback, NULL);
+    if (gEventTap != NULL) {
+        gTapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, gEventTap, 0);
+        CFRunLoopAddSource(CFRunLoopGetMain(), gTapSource, kCFRunLoopCommonModes);
+        CGEventTapEnable(gEventTap, true);
+    }
+}
+
+static void pollClipboard(void) {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSInteger cc = pb.changeCount;
+    if (cc == gLastClipChangeCount) return;
+    gLastClipChangeCount = cc;
+    if (cc == gIgnoreClipChangeCount) return;
+
+    // Priority 1: Files / Folders
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (urls.count > 0) {
+        NSMutableArray<NSString *> *paths = [NSMutableArray array];
+        for (NSURL *u in urls) {
+            if (u.isFileURL && u.path.length > 0) [paths addObject:u.path];
+        }
+        if (paths.count > 0) {
+            NSString *joined = [paths componentsJoinedByString:@"\n"];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                goDarwinClipboardFiles((char *)joined.UTF8String);
+            });
+            return;
+        }
+    }
+
+    // Priority 2: Image (PNG or TIFF -> PNG)
+    NSData *png = [pb dataForType:NSPasteboardTypePNG];
+    if (!png) {
+        NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+        if (tiff) {
+            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+            if (rep) {
+                png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            }
+        }
+    }
+    if (png.length > 0) {
+        NSData *copyData = [png copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            goDarwinClipboardPNG((void *)copyData.bytes, (int)copyData.length);
+        });
+        return;
+    }
+
+    // Priority 3: UTF-8 Text
+    NSString *str = [pb stringForType:NSPasteboardTypeString];
+    if (str.length > 0) {
+        NSString *copyStr = [str copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            goDarwinClipboardText((char *)copyStr.UTF8String);
+        });
+    }
+}
+
+// ============================================================================
+// Public C API
+// ============================================================================
+
+void gl_darwin_init(const char *uiURL) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        gUIURL = uiURL ? [NSString stringWithUTF8String:uiURL] : @"";
+        gStatusCtrl = [[GLStatusController alloc] initWithURL:gUIURL];
+        gPortalWin = [[GLEdgePortalWindow alloc] init];
+        gCardPanel = [[GLFloatingCardPanel alloc] init];
+
+        gLastClipChangeCount = [NSPasteboard generalPasteboard].changeCount;
+        tryInstallEventTap();
+
+        gStatusCtrl.clipTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            pollClipboard();
+        }];
+        gStatusCtrl.permTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            if (gEventTap == NULL) {
+                tryInstallEventTap();
+            }
+        }];
+    }
+}
+
+void gl_darwin_run_loop(void) {
+    @autoreleasepool {
+        [NSApp run];
+    }
+}
+
+void gl_darwin_stop(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gCapturing) {
+            CGAssociateMouseAndMouseCursorPosition(true);
+            CGDisplayShowCursor(CGMainDisplayID());
+            gCapturing = false;
+        }
+        if (gEventTap) {
+            CGEventTapEnable(gEventTap, false);
+            CFRelease(gEventTap);
+            gEventTap = NULL;
+        }
+        [NSApp terminate:nil];
+    });
+}
+
+void gl_darwin_screen_size(int *outW, int *outH) {
+    CGRect b = mainDisplayBounds();
+    *outW = (int)b.size.width;
+    *outH = (int)b.size.height;
+}
+
+void gl_darwin_set_linked_edges(int edgeMask) {
+    gLinkedEdges = edgeMask;
+}
+
+void gl_darwin_set_remote_capture(bool active) {
+    gCapturing = active;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CGRect b = mainDisplayBounds();
+        if (active) {
+            CGAssociateMouseAndMouseCursorPosition(false);
+            CGWarpMouseCursorPosition(CGPointMake(b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0));
+            CGDisplayHideCursor(CGMainDisplayID());
+        } else {
+            CGAssociateMouseAndMouseCursorPosition(true);
+            CGDisplayShowCursor(CGMainDisplayID());
+        }
+    });
+}
+
+void gl_darwin_set_controlled_by_remote(bool active) {
+    gControlled = active;
+}
+
+void gl_darwin_warp_cursor_norm(float normX, float normY) {
+    CGRect b = mainDisplayBounds();
+    CGPoint pt = CGPointMake(b.origin.x + clamp01f(normX) * b.size.width, b.origin.y + clamp01f(normY) * b.size.height);
+    CGWarpMouseCursorPosition(pt);
+}
+
+int gl_darwin_inject_mouse_rel(int16_t dx, int16_t dy, float *outNormPos) {
+    CGRect b = mainDisplayBounds();
+    CGEventRef curEv = CGEventCreate(NULL);
+    CGPoint pt = CGEventGetLocation(curEv);
+    CFRelease(curEv);
+
+    CGFloat nx = pt.x + (CGFloat)dx;
+    CGFloat ny = pt.y + (CGFloat)dy;
+
+    int hitEdge = 0;
+    float normPos = 0.5f;
+    if (nx <= b.origin.x && (gLinkedEdges & GL_EDGE_LEFT)) {
+        hitEdge = GL_EDGE_LEFT;
+        normPos = clamp01f((float)((ny - b.origin.y) / b.size.height));
+        nx = b.origin.x + 1;
+    } else if (nx >= b.origin.x + b.size.width - 1 && (gLinkedEdges & GL_EDGE_RIGHT)) {
+        hitEdge = GL_EDGE_RIGHT;
+        normPos = clamp01f((float)((ny - b.origin.y) / b.size.height));
+        nx = b.origin.x + b.size.width - 2;
+    } else if (ny <= b.origin.y && (gLinkedEdges & GL_EDGE_TOP)) {
+        hitEdge = GL_EDGE_TOP;
+        normPos = clamp01f((float)((nx - b.origin.x) / b.size.width));
+        ny = b.origin.y + 1;
+    } else if (ny >= b.origin.y + b.size.height - 1 && (gLinkedEdges & GL_EDGE_BOTTOM)) {
+        hitEdge = GL_EDGE_BOTTOM;
+        normPos = clamp01f((float)((nx - b.origin.x) / b.size.width));
+        ny = b.origin.y + b.size.height - 2;
+    }
+
+    if (nx < b.origin.x) nx = b.origin.x;
+    if (nx > b.origin.x + b.size.width - 1) nx = b.origin.x + b.size.width - 1;
+    if (ny < b.origin.y) ny = b.origin.y;
+    if (ny > b.origin.y + b.size.height - 1) ny = b.origin.y + b.size.height - 1;
+
+    CGEventType moveType = gLeftMouseDown ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, moveType, CGPointMake(nx, ny), kCGMouseButtonLeft);
+    if (ev) {
+        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GL_MAGIC_TAG);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+    if (outNormPos) *outNormPos = normPos;
+    return hitEdge;
+}
+
+void gl_darwin_inject_mouse_button(uint8_t button, bool down) {
+    CGEventRef curEv = CGEventCreate(NULL);
+    CGPoint pt = CGEventGetLocation(curEv);
+    CFRelease(curEv);
+
+    CGEventType et = kCGEventLeftMouseDown;
+    CGMouseButton mb = kCGMouseButtonLeft;
+    if (button == 1) {
+        gLeftMouseDown = down;
+        et = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+        mb = kCGMouseButtonLeft;
+    } else if (button == 2) {
+        et = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+        mb = kCGMouseButtonRight;
+    } else {
+        et = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+        mb = kCGMouseButtonCenter;
+    }
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, et, pt, mb);
+    if (ev) {
+        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GL_MAGIC_TAG);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void gl_darwin_inject_mouse_wheel(int16_t dx, int16_t dy) {
+    CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, (int32_t)dy, (int32_t)dx);
+    if (ev) {
+        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GL_MAGIC_TAG);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void gl_darwin_inject_key(uint16_t macKeyCode, bool down, uint16_t mods) {
+    CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)macKeyCode, down);
+    if (ev) {
+        CGEventSetFlags(ev, modMaskToCGFlags(mods));
+        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GL_MAGIC_TAG);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void gl_darwin_set_clipboard_text(const char *utf8) {
+    if (!utf8) return;
+    NSString *s = [NSString stringWithUTF8String:utf8];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:s forType:NSPasteboardTypeString];
+        gIgnoreClipChangeCount = pb.changeCount;
+        gLastClipChangeCount = pb.changeCount;
+    });
+}
+
+void gl_darwin_set_clipboard_png(const void *bytes, int length) {
+    if (!bytes || length <= 0) return;
+    NSData *data = [NSData dataWithBytes:bytes length:(NSUInteger)length];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setData:data forType:NSPasteboardTypePNG];
+        gIgnoreClipChangeCount = pb.changeCount;
+        gLastClipChangeCount = pb.changeCount;
+    });
+}
+
+void gl_darwin_set_clipboard_files(const char **paths, int count) {
+    if (!paths || count <= 0) return;
+    NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:count];
+    for (int i = 0; i < count; i++) {
+        if (paths[i]) {
+            [urls addObject:[NSURL fileURLWithPath:[NSString stringWithUTF8String:paths[i]]]];
+        }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb writeObjects:urls];
+        gIgnoreClipChangeCount = pb.changeCount;
+        gLastClipChangeCount = pb.changeCount;
+    });
+}
+
+void gl_darwin_show_floating_card(
+    const char *title,
+    const char *subtitle,
+    float progress,
+    bool completed,
+    bool failed,
+    const char **paths,
+    int pathCount,
+    float cursorNormX,
+    float cursorNormY
+) {
+    NSString *t = title ? [NSString stringWithUTF8String:title] : @"GlideLink";
+    NSString *sub = subtitle ? [NSString stringWithUTF8String:subtitle] : @"";
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    for (int i = 0; i < pathCount; i++) {
+        if (paths && paths[i]) {
+            [urls addObject:[NSURL fileURLWithPath:[NSString stringWithUTF8String:paths[i]]]];
+        }
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gCardPanel) return;
+        gCardPanel.cardView.titleText = t;
+        gCardPanel.cardView.subtitleText = sub;
+        gCardPanel.cardView.progress = progress;
+        gCardPanel.cardView.completed = completed;
+        gCardPanel.cardView.failed = failed;
+        gCardPanel.cardView.fileURLs = urls;
+        [gCardPanel.cardView setNeedsDisplay:YES];
+
+        NSScreen *scr = [NSScreen mainScreen];
+        if (scr) {
+            NSRect sf = scr.visibleFrame;
+            CGFloat cw = gCardPanel.frame.size.width;
+            CGFloat ch = gCardPanel.frame.size.height;
+            CGFloat x = sf.origin.x + clamp01f(cursorNormX) * sf.size.width + 18.0;
+            CGFloat y = sf.origin.y + (1.0 - clamp01f(cursorNormY)) * sf.size.height - ch - 18.0;
+            if (x + cw > sf.origin.x + sf.size.width - 12.0) x = sf.origin.x + sf.size.width - cw - 12.0;
+            if (x < sf.origin.x + 12.0) x = sf.origin.x + 12.0;
+            if (y < sf.origin.y + 12.0) y = sf.origin.y + 12.0;
+            if (y + ch > sf.origin.y + sf.size.height - 12.0) y = sf.origin.y + sf.size.height - ch - 12.0;
+            [gCardPanel setFrameOrigin:NSMakePoint(x, y)];
+        }
+        [gCardPanel orderFrontRegardless];
+        if (completed || failed) {
+            [gCardPanel scheduleHideAfter:8.0];
+        } else {
+            [gCardPanel.autoHideTimer invalidate];
+            gCardPanel.autoHideTimer = nil;
+        }
+    });
+}
+
+void gl_darwin_hide_floating_card(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gCardPanel) [gCardPanel orderOut:nil];
+    });
+}
+
+void gl_darwin_open_panel(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gStatusCtrl) [gStatusCtrl showPanel];
+    });
+}
+
+void gl_darwin_reveal_file(const char *path) {
+    if (!path) return;
+    NSString *p = [NSString stringWithUTF8String:path];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSURL *u = [NSURL fileURLWithPath:p];
+        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[u]];
+    });
+}
+
+bool gl_darwin_is_accessibility_granted(void) {
+    return AXIsProcessTrusted();
+}
+
+void gl_darwin_request_accessibility(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+        NSURL *u = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+        if (u) [[NSWorkspace sharedWorkspace] openURL:u];
+    });
+}
+
+void gl_darwin_update_tray_title(int connectedCount, bool transferring) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gStatusCtrl) [gStatusCtrl updateBadge:connectedCount transferring:transferring];
+    });
+}

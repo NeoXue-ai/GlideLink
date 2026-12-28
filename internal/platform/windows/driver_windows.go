@@ -1,0 +1,857 @@
+//go:build windows
+
+package windows
+
+import (
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"unsafe"
+
+	"github.com/NeoXue-ai/GlideLink/internal/clipboard"
+	"github.com/NeoXue-ai/GlideLink/internal/identity"
+	"github.com/NeoXue-ai/GlideLink/internal/platform"
+	"github.com/NeoXue-ai/GlideLink/internal/protocol"
+	"github.com/NeoXue-ai/GlideLink/internal/transfer"
+)
+
+var globalDriver *Driver
+
+// Driver implements platform.Driver on Windows 10/11 using pure-Go Win32 DLL calls (zero CGo).
+type Driver struct {
+	uiURL string
+	cb    platform.Callbacks
+
+	linkedMu    sync.RWMutex
+	linkedEdges map[identity.Edge]bool
+
+	capturing  atomic.Bool
+	controlled atomic.Bool
+	leftDown   atomic.Bool
+	ignoreClip atomic.Int32
+
+	anchorX int32
+	anchorY int32
+
+	trayHwnd   uintptr
+	portalHwnd uintptr
+	cardHwnd   uintptr
+	mouseHook  uintptr
+	kbdHook    uintptr
+
+	activePortalEdge identity.Edge
+	pendingPortal    atomic.Int32 // 0=none, 1=L, 2=R, 3=T, 4=B
+
+	cardMu    sync.RWMutex
+	cardState platform.FloatingCardState
+
+	readyCh chan error
+}
+
+func New() *Driver {
+	return &Driver{
+		linkedEdges: make(map[identity.Edge]bool),
+		readyCh:     make(chan error, 1),
+	}
+}
+
+func (d *Driver) Start(uiURL string, cb platform.Callbacks) error {
+	d.uiURL = uiURL
+	d.cb = cb
+	globalDriver = d
+	return nil
+}
+
+func (d *Driver) RunMainLoop() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	enablePerMonitorDPI()
+	ensureOLEDragVtables()
+	defer procOleUninitialize.Call()
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	d.createWindows(hInst)
+	d.installHooks(hInst)
+	d.addTrayIcon("GlideLink — 同 Wi-Fi 无缝鼠键与文件互联")
+	procAddClipboardFormatListener.Call(d.trayHwnd)
+
+	var m msg
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
+
+	procRemoveClipboardFormatListener.Call(d.trayHwnd)
+	d.removeTrayIcon()
+	if d.mouseHook != 0 {
+		procUnhookWindowsHookEx.Call(d.mouseHook)
+	}
+	if d.kbdHook != 0 {
+		procUnhookWindowsHookEx.Call(d.kbdHook)
+	}
+}
+
+func (d *Driver) Stop() {
+	d.capturing.Store(false)
+	d.controlled.Store(false)
+	if d.trayHwnd != 0 {
+		procPostMessageW.Call(d.trayHwnd, wmAppStop, 0, 0)
+	}
+}
+
+func (d *Driver) ScreenSize() (int, int) {
+	w, _, _ := procGetSystemMetrics.Call(smCxScreen)
+	h, _, _ := procGetSystemMetrics.Call(smCyScreen)
+	if w == 0 || h == 0 {
+		return 1920, 1080
+	}
+	return int(w), int(h)
+}
+
+func (d *Driver) SetLinkedEdges(edges map[identity.Edge]bool) {
+	d.linkedMu.Lock()
+	d.linkedEdges = make(map[identity.Edge]bool, len(edges))
+	for k, v := range edges {
+		d.linkedEdges[k] = v
+	}
+	d.linkedMu.Unlock()
+}
+
+func (d *Driver) isEdgeLinked(e identity.Edge) bool {
+	d.linkedMu.RLock()
+	v := d.linkedEdges[e]
+	d.linkedMu.RUnlock()
+	return v
+}
+
+func (d *Driver) SetRemoteCapture(active bool) {
+	if active {
+		w, h := d.ScreenSize()
+		d.anchorX = int32(w / 2)
+		d.anchorY = int32(h / 2)
+		procSetCursorPos.Call(uintptr(d.anchorX), uintptr(d.anchorY))
+	}
+	d.capturing.Store(active)
+}
+
+func (d *Driver) SetControlledByRemote(active bool) {
+	d.controlled.Store(active)
+}
+
+func (d *Driver) WarpCursorNormalized(normX, normY float32) {
+	w, h := d.ScreenSize()
+	x := int32(clamp01(normX) * float32(w-1))
+	y := int32(clamp01(normY) * float32(h-1))
+	procSetCursorPos.Call(uintptr(x), uintptr(y))
+}
+
+func (d *Driver) InjectMouseMoveRel(dx, dy int16) (identity.Edge, float32) {
+	var pt point
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	w, h := d.ScreenSize()
+	nx := pt.X + int32(dx)
+	ny := pt.Y + int32(dy)
+
+	var hit identity.Edge
+	var normPos float32 = 0.5
+	if nx <= 0 && d.isEdgeLinked(identity.EdgeLeft) {
+		hit = identity.EdgeLeft
+		normPos = clamp01(float32(ny) / float32(h))
+		nx = 1
+	} else if nx >= int32(w-1) && d.isEdgeLinked(identity.EdgeRight) {
+		hit = identity.EdgeRight
+		normPos = clamp01(float32(ny) / float32(h))
+		nx = int32(w - 2)
+	} else if ny <= 0 && d.isEdgeLinked(identity.EdgeTop) {
+		hit = identity.EdgeTop
+		normPos = clamp01(float32(nx) / float32(w))
+		ny = 1
+	} else if ny >= int32(h-1) && d.isEdgeLinked(identity.EdgeBottom) {
+		hit = identity.EdgeBottom
+		normPos = clamp01(float32(nx) / float32(w))
+		ny = int32(h - 2)
+	}
+
+	if nx < 0 {
+		nx = 0
+	}
+	if nx >= int32(w) {
+		nx = int32(w - 1)
+	}
+	if ny < 0 {
+		ny = 0
+	}
+	if ny >= int32(h) {
+		ny = int32(h - 1)
+	}
+
+	absX := int32((int64(nx) * 65535) / int64(max1(w-1)))
+	absY := int32((int64(ny) * 65535) / int64(max1(h-1)))
+	inp := mouseInputUnion{
+		Type: inputMouse,
+		Mi: mouseInput{
+			Dx:          absX,
+			Dy:          absY,
+			DwFlags:     mouseEventfMove | mouseEventfAbsolute,
+			DwExtraInfo: glMagicTag,
+		},
+	}
+	procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	return hit, normPos
+}
+
+func (d *Driver) InjectMouseButton(button uint8, down bool) {
+	var flags uint32
+	var mdata uint32
+	switch button {
+	case protocol.MouseLeft:
+		if down {
+			flags = mouseEventfLeftDown
+		} else {
+			flags = mouseEventfLeftUp
+		}
+	case protocol.MouseRight:
+		if down {
+			flags = mouseEventfRightDown
+		} else {
+			flags = mouseEventfRightUp
+		}
+	case protocol.MouseMiddle:
+		if down {
+			flags = mouseEventfMiddleDown
+		} else {
+			flags = mouseEventfMiddleUp
+		}
+	case protocol.MouseX1:
+		mdata = 1
+		if down {
+			flags = mouseEventfXDown
+		} else {
+			flags = mouseEventfXUp
+		}
+	case protocol.MouseX2:
+		mdata = 2
+		if down {
+			flags = mouseEventfXDown
+		} else {
+			flags = mouseEventfXUp
+		}
+	default:
+		return
+	}
+	inp := mouseInputUnion{
+		Type: inputMouse,
+		Mi: mouseInput{
+			MouseData:   mdata,
+			DwFlags:     flags,
+			DwExtraInfo: glMagicTag,
+		},
+	}
+	procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+}
+
+func (d *Driver) InjectMouseWheel(dx, dy int16) {
+	if dy != 0 {
+		inp := mouseInputUnion{
+			Type: inputMouse,
+			Mi: mouseInput{
+				MouseData:   uint32(int32(dy) * 8),
+				DwFlags:     mouseEventfWheel,
+				DwExtraInfo: glMagicTag,
+			},
+		}
+		procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	}
+	if dx != 0 {
+		inp := mouseInputUnion{
+			Type: inputMouse,
+			Mi: mouseInput{
+				MouseData:   uint32(int32(-dx) * 8),
+				DwFlags:     mouseEventfHWheel,
+				DwExtraInfo: glMagicTag,
+			},
+		}
+		procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	}
+}
+
+func (d *Driver) InjectKey(hid uint16, down bool, mods uint16) {
+	vk, ok := protocol.HIDToWinVK(hid)
+	if !ok {
+		return
+	}
+	scan, _, _ := procMapVirtualKeyW.Call(uintptr(vk), 0)
+	var flags uint32
+	if isExtendedVK(vk) {
+		flags |= keyEventfExtendedKey
+	}
+	if !down {
+		flags |= keyEventfKeyUp
+	}
+	inp := keybdInputUnion{
+		Type: inputKeyboard,
+		Ki: keybdInput{
+			WVk:         vk,
+			WScan:       uint16(scan),
+			DwFlags:     flags,
+			DwExtraInfo: glMagicTag,
+		},
+	}
+	procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+}
+
+func (d *Driver) SetClipboard(content clipboard.Content) error {
+	d.ignoreClip.Store(1)
+	err := writeNativeClipboard(d.trayHwnd, content)
+	if err != nil {
+		d.ignoreClip.Store(0)
+	}
+	return err
+}
+
+func (d *Driver) ShowFloatingCard(state platform.FloatingCardState) {
+	d.cardMu.Lock()
+	d.cardState = state
+	d.cardMu.Unlock()
+	if d.trayHwnd != 0 {
+		procPostMessageW.Call(d.trayHwnd, wmAppShowCard, 0, 0)
+	}
+}
+
+func (d *Driver) HideFloatingCard() {
+	if d.trayHwnd != 0 {
+		procPostMessageW.Call(d.trayHwnd, wmAppHideCard, 0, 0)
+	}
+}
+
+func (d *Driver) OpenControlPanel() {
+	if d.uiURL == "" {
+		return
+	}
+	// Prefer sleek frameless Edge App window (built into every Win10/11), fallback to default browser
+	edgePaths := []string{
+		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+		`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
+	}
+	for _, ep := range edgePaths {
+		cmd := exec.Command(ep, "--app="+d.uiURL, "--window-size=440,660")
+		if err := cmd.Start(); err == nil {
+			return
+		}
+	}
+	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", d.uiURL).Start()
+}
+
+func (d *Driver) RevealInFileManager(path string) {
+	if path == "" {
+		return
+	}
+	_ = exec.Command("explorer.exe", "/select,", filepath.Clean(path)).Start()
+}
+
+func (d *Driver) CheckPermissions() platform.PermissionStatus {
+	return platform.PermissionStatus{
+		AccessibilityGranted: true,
+		FirewallHint:         "若局域网发现不到设备，可点下方按钮一键放行 Windows 私有网络防火墙。",
+	}
+}
+
+func (d *Driver) RequestPermissions() {
+	// One-click elevated Windows Firewall rule helper for LAN discovery + dual TLS ports
+	args := `/c netsh advfirewall firewall delete rule name="GlideLink-LAN" >nul 2>&1 & ` +
+		`netsh advfirewall firewall add rule name="GlideLink-LAN" dir=in action=allow protocol=UDP localport=41890 profile=private,domain & ` +
+		`netsh advfirewall firewall add rule name="GlideLink-LAN" dir=in action=allow protocol=TCP localport=41891-41892 profile=private,domain`
+	procShellExecuteW.Call(
+		0,
+		uintptr(unsafe.Pointer(utf16Ptr("runas"))),
+		uintptr(unsafe.Pointer(utf16Ptr("cmd.exe"))),
+		uintptr(unsafe.Pointer(utf16Ptr(args))),
+		0,
+		swHide,
+	)
+}
+
+func (d *Driver) UpdateTrayStatus(connectedCount int, activeTransfers []transfer.Progress) {
+	if d.trayHwnd == 0 {
+		return
+	}
+	transferring := uintptr(0)
+	for _, t := range activeTransfers {
+		if t.Status == "transferring" {
+			transferring = 1
+			break
+		}
+	}
+	procPostMessageW.Call(d.trayHwnd, wmAppUpdateTray, uintptr(connectedCount), transferring)
+}
+
+// --- Win32 Windows, Tray & Low-Level Hook Implementation ---
+
+func (d *Driver) createWindows(hInst uintptr) {
+	trayClass := utf16Ptr("GlideLinkTrayWnd")
+	wcTray := wndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		LpfnWndProc:   syscall.NewCallback(trayWndProc),
+		HInstance:     hInst,
+		LpszClassName: trayClass,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcTray)))
+	d.trayHwnd, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(trayClass)), uintptr(unsafe.Pointer(utf16Ptr("GlideLink"))), 0, 0, 0, 0, 0, 0, 0, hInst, 0)
+
+	portalClass := utf16Ptr("GlideLinkPortalWnd")
+	wcPortal := wndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		LpfnWndProc:   syscall.NewCallback(portalWndProc),
+		HInstance:     hInst,
+		LpszClassName: portalClass,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcPortal)))
+	d.portalHwnd, _, _ = procCreateWindowExW.Call(
+		wsExTopmost|wsExToolWin|wsExLayered|wsExAccept|wsExNoAct,
+		uintptr(unsafe.Pointer(portalClass)),
+		uintptr(unsafe.Pointer(utf16Ptr("GlideLinkDrop"))),
+		wsPopup,
+		0, 0, 60, 280, 0, 0, hInst, 0,
+	)
+	procSetLayeredWindowAttributes.Call(d.portalHwnd, 0, 215, lwaAlpha)
+	procDragAcceptFiles.Call(d.portalHwnd, 1)
+
+	cardClass := utf16Ptr("GlideLinkCardWnd")
+	wcCard := wndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		LpfnWndProc:   syscall.NewCallback(cardWndProc),
+		HInstance:     hInst,
+		LpszClassName: cardClass,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcCard)))
+	d.cardHwnd, _, _ = procCreateWindowExW.Call(
+		wsExTopmost|wsExToolWin|wsExLayered|wsExNoAct,
+		uintptr(unsafe.Pointer(cardClass)),
+		uintptr(unsafe.Pointer(utf16Ptr("GlideLinkCard"))),
+		wsPopup,
+		0, 0, 340, 82, 0, 0, hInst, 0,
+	)
+	procSetLayeredWindowAttributes.Call(d.cardHwnd, 0, 240, lwaAlpha)
+}
+
+func (d *Driver) installHooks(hInst uintptr) {
+	d.mouseHook, _, _ = procSetWindowsHookExW.Call(whMouseLL, syscall.NewCallback(lowLevelMouseProc), hInst, 0)
+	d.kbdHook, _, _ = procSetWindowsHookExW.Call(whKeyboardLL, syscall.NewCallback(lowLevelKeyboardProc), hInst, 0)
+}
+
+func (d *Driver) addTrayIcon(tip string) {
+	hIcon, _, _ := procLoadIconW.Call(0, idiApplication)
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.Hwnd = d.trayHwnd
+	nid.UID = 1
+	nid.UFlags = nifMessage | nifIcon | nifTip
+	nid.UCallbackMessage = wmAppTray
+	nid.HIcon = hIcon
+	copy(nid.SzTip[:], syscall.StringToUTF16(tip))
+	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+}
+
+func (d *Driver) modifyTrayTip(tip string) {
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.Hwnd = d.trayHwnd
+	nid.UID = 1
+	nid.UFlags = nifTip
+	copy(nid.SzTip[:], syscall.StringToUTF16(tip))
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
+func (d *Driver) removeTrayIcon() {
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.Hwnd = d.trayHwnd
+	nid.UID = 1
+	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+}
+
+func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+	d := globalDriver
+	switch message {
+	case wmAppTray:
+		if lParam == wmLButtonUp {
+			go d.OpenControlPanel()
+		} else if lParam == wmRButtonUp {
+			menu, _, _ := procCreatePopupMenu.Call()
+			procAppendMenuW.Call(menu, mfString, menuIDOpenPanel, uintptr(unsafe.Pointer(utf16Ptr("打开 GlideLink 控制面板"))))
+			procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+			procAppendMenuW.Call(menu, mfString, menuIDQuit, uintptr(unsafe.Pointer(utf16Ptr("退出 GlideLink"))))
+			var pt point
+			procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			procSetForegroundWindow.Call(hwnd)
+			cmd, _, _ := procTrackPopupMenu.Call(menu, tpmRightButton|tpmBottomAlign|tpmReturnCmd, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
+			procDestroyMenu.Call(menu)
+			if cmd == menuIDOpenPanel {
+				go d.OpenControlPanel()
+			} else if cmd == menuIDQuit && d.cb.OnQuitRequested != nil {
+				go d.cb.OnQuitRequested()
+			}
+		}
+		return 0
+
+	case wmClipboardUpdate:
+		if d.ignoreClip.Swap(0) != 0 {
+			return 0
+		}
+		if c, ok := readNativeClipboard(hwnd); ok && d.cb.OnClipboardChanged != nil {
+			go d.cb.OnClipboardChanged(c)
+		}
+		return 0
+
+	case wmAppUpdatePortal:
+		code := d.pendingPortal.Load()
+		d.showPortalOnEdge(codeToEdge(code))
+		return 0
+
+	case wmAppShowCard:
+		d.cardMu.RLock()
+		st := d.cardState
+		d.cardMu.RUnlock()
+		d.positionAndShowCard(st)
+		return 0
+
+	case wmAppHideCard:
+		procShowWindow.Call(d.cardHwnd, swHide)
+		return 0
+
+	case wmAppUpdateTray:
+		cnt := int(wParam)
+		if lParam != 0 {
+			d.modifyTrayTip("GlideLink — 正在传输文件...")
+		} else if cnt > 0 {
+			d.modifyTrayTip(fmt.Sprintf("GlideLink — 已连接 %d 台设备", cnt))
+		} else {
+			d.modifyTrayTip("GlideLink — 等待局域网设备连接")
+		}
+		return 0
+
+	case wmAppStop:
+		procDestroyWindow.Call(d.portalHwnd)
+		procDestroyWindow.Call(d.cardHwnd)
+		procDestroyWindow.Call(hwnd)
+		procPostQuitMessage.Call(0)
+		return 0
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
+	return r
+}
+
+func portalWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+	d := globalDriver
+	switch message {
+	case wmPaint:
+		d.paintPortal(hwnd)
+		return 0
+	case wmDropFiles:
+		hDrop := wParam
+		cnt, _, _ := procDragQueryFileW.Call(hDrop, 0xFFFFFFFF, 0, 0)
+		paths := make([]string, 0, cnt)
+		for i := uintptr(0); i < cnt; i++ {
+			need, _, _ := procDragQueryFileW.Call(hDrop, i, 0, 0)
+			if need == 0 || need > 32768 {
+				continue
+			}
+			buf := make([]uint16, need+1)
+			procDragQueryFileW.Call(hDrop, i, uintptr(unsafe.Pointer(&buf[0])), need+1)
+			if s := strings.TrimSpace(syscall.UTF16ToString(buf)); s != "" {
+				paths = append(paths, s)
+			}
+		}
+		procDragFinish.Call(hDrop)
+		edge := d.activePortalEdge
+		d.showPortalOnEdge("")
+		if len(paths) > 0 && edge != "" && d.cb.OnEdgeFilesDropped != nil {
+			var pt point
+			procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			w, h := d.ScreenSize()
+			normPos := float32(0.5)
+			if edge == identity.EdgeLeft || edge == identity.EdgeRight {
+				normPos = clamp01(float32(pt.Y) / float32(h))
+			} else {
+				normPos = clamp01(float32(pt.X) / float32(w))
+			}
+			go d.cb.OnEdgeFilesDropped(edge, normPos, paths)
+		}
+		return 0
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
+	return r
+}
+
+func cardWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+	d := globalDriver
+	switch message {
+	case wmPaint:
+		d.paintCard(hwnd)
+		return 0
+	case wmTimer:
+		procKillTimer.Call(hwnd, 1)
+		procShowWindow.Call(hwnd, swHide)
+		return 0
+	case wmLButtonDown:
+		d.cardMu.RLock()
+		st := d.cardState
+		d.cardMu.RUnlock()
+		if st.Status == "completed" && len(st.SavedPaths) > 0 {
+			// Native OLE DoDragDrop: grab pill and drop straight into WeChat / Browser / Explorer!
+			procKillTimer.Call(hwnd, 1)
+			startNativeFileDrag(st.SavedPaths)
+			procSetTimer.Call(hwnd, 1, 5000, 0)
+		} else if st.Status == "failed" {
+			procShowWindow.Call(hwnd, swHide)
+		}
+		return 0
+	case wmRButtonUp:
+		d.cardMu.RLock()
+		st := d.cardState
+		d.cardMu.RUnlock()
+		if len(st.SavedPaths) > 0 {
+			go d.RevealInFileManager(st.SavedPaths[0])
+		}
+		procShowWindow.Call(hwnd, swHide)
+		return 0
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
+	return r
+}
+
+func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
+	d := globalDriver
+	if nCode < 0 || d == nil {
+		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+		return r
+	}
+	ms := (*msllHookStruct)(winPtr(lParam))
+	if ms.Flags&llmhfInjected != 0 || ms.DwExtraInfo == glMagicTag {
+		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+		return r
+	}
+
+	if wParam == wmLButtonDown {
+		d.leftDown.Store(true)
+	} else if wParam == wmLButtonUp {
+		d.leftDown.Store(false)
+		if d.pendingPortal.Swap(0) != 0 {
+			procPostMessageW.Call(d.trayHwnd, wmAppUpdatePortal, 0, 0)
+		}
+	}
+
+	// Physical reclaim if controlled by a remote device
+	if d.controlled.Load() {
+		if wParam == wmMouseMove || wParam == wmLButtonDown || wParam == wmRButtonDown {
+			if d.cb.OnPhysicalActivity != nil {
+				go d.cb.OnPhysicalActivity()
+			}
+		}
+		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+		return r
+	}
+
+	// Remote capture mode: forward relative deltas, buttons, wheel and swallow locally
+	if d.capturing.Load() {
+		switch wParam {
+		case wmMouseMove:
+			dx := int16(ms.Pt.X - d.anchorX)
+			dy := int16(ms.Pt.Y - d.anchorY)
+			if dx != 0 || dy != 0 {
+				procSetCursorPos.Call(uintptr(d.anchorX), uintptr(d.anchorY))
+				if d.cb.OnCapturedMouseRel != nil {
+					d.cb.OnCapturedMouseRel(dx, dy)
+				}
+			}
+			return 1
+		case wmLButtonDown:
+			if d.cb.OnCapturedMouseButton != nil {
+				d.cb.OnCapturedMouseButton(protocol.MouseLeft, true)
+			}
+			return 1
+		case wmLButtonUp:
+			if d.cb.OnCapturedMouseButton != nil {
+				d.cb.OnCapturedMouseButton(protocol.MouseLeft, false)
+			}
+			return 1
+		case wmRButtonDown:
+			if d.cb.OnCapturedMouseButton != nil {
+				d.cb.OnCapturedMouseButton(protocol.MouseRight, true)
+			}
+			return 1
+		case wmRButtonUp:
+			if d.cb.OnCapturedMouseButton != nil {
+				d.cb.OnCapturedMouseButton(protocol.MouseRight, false)
+			}
+			return 1
+		case wmMButtonDown:
+			if d.cb.OnCapturedMouseButton != nil {
+				d.cb.OnCapturedMouseButton(protocol.MouseMiddle, true)
+			}
+			return 1
+		case wmMButtonUp:
+			if d.cb.OnCapturedMouseButton != nil {
+				d.cb.OnCapturedMouseButton(protocol.MouseMiddle, false)
+			}
+			return 1
+		case wmXButtonDown, wmXButtonUp:
+			xb := uint8(protocol.MouseX1)
+			if (ms.MouseData >> 16) == 2 {
+				xb = protocol.MouseX2
+			}
+			if d.cb.OnCapturedMouseButton != nil {
+				d.cb.OnCapturedMouseButton(xb, wParam == wmXButtonDown)
+			}
+			return 1
+		case wmMouseWheel:
+			delta := int16(ms.MouseData>>16) / 8
+			if d.cb.OnCapturedMouseWheel != nil {
+				d.cb.OnCapturedMouseWheel(0, delta)
+			}
+			return 1
+		case wmMouseHWheel:
+			delta := int16(ms.MouseData>>16) / 8
+			if d.cb.OnCapturedMouseWheel != nil {
+				d.cb.OnCapturedMouseWheel(-delta, 0)
+			}
+			return 1
+		}
+	}
+
+	// Local mode: edge drag portal activation or normal cursor edge transition
+	if wParam == wmMouseMove {
+		w, h := d.ScreenSize()
+		if d.leftDown.Load() {
+			var near int32
+			margin := int32(32)
+			if d.isEdgeLinked(identity.EdgeLeft) && ms.Pt.X <= margin {
+				near = 1
+			} else if d.isEdgeLinked(identity.EdgeRight) && ms.Pt.X >= int32(w)-margin {
+				near = 2
+			} else if d.isEdgeLinked(identity.EdgeTop) && ms.Pt.Y <= margin {
+				near = 3
+			} else if d.isEdgeLinked(identity.EdgeBottom) && ms.Pt.Y >= int32(h)-margin {
+				near = 4
+			}
+			if d.pendingPortal.Swap(near) != near {
+				procPostMessageW.Call(d.trayHwnd, wmAppUpdatePortal, 0, 0)
+			}
+		} else {
+			var hit identity.Edge
+			var normPos float32 = 0.5
+			if d.isEdgeLinked(identity.EdgeLeft) && ms.Pt.X <= 0 {
+				hit = identity.EdgeLeft
+				normPos = clamp01(float32(ms.Pt.Y) / float32(h))
+			} else if d.isEdgeLinked(identity.EdgeRight) && ms.Pt.X >= int32(w-1) {
+				hit = identity.EdgeRight
+				normPos = clamp01(float32(ms.Pt.Y) / float32(h))
+			} else if d.isEdgeLinked(identity.EdgeTop) && ms.Pt.Y <= 0 {
+				hit = identity.EdgeTop
+				normPos = clamp01(float32(ms.Pt.X) / float32(w))
+			} else if d.isEdgeLinked(identity.EdgeBottom) && ms.Pt.Y >= int32(h-1) {
+				hit = identity.EdgeBottom
+				normPos = clamp01(float32(ms.Pt.X) / float32(w))
+			}
+			if hit != "" && d.cb.OnEdgeHit != nil {
+				go d.cb.OnEdgeHit(hit, normPos)
+			}
+		}
+	}
+
+	r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+	return r
+}
+
+func lowLevelKeyboardProc(nCode int32, wParam, lParam uintptr) uintptr {
+	d := globalDriver
+	if nCode < 0 || d == nil {
+		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+		return r
+	}
+	kb := (*kbdllHookStruct)(winPtr(lParam))
+	if kb.Flags&llkhfInjected != 0 || kb.DwExtraInfo == glMagicTag {
+		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+		return r
+	}
+
+	down := wParam == wmKeyDown || wParam == wmSysKeyDown
+	if d.controlled.Load() && down {
+		if d.cb.OnPhysicalActivity != nil {
+			go d.cb.OnPhysicalActivity()
+		}
+		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+		return r
+	}
+
+	if d.capturing.Load() {
+		mods := currentWinModMask()
+		// Emergency escape: Ctrl + Alt + Shift + Esc (0x1B)
+		if down && kb.VkCode == 0x1B && (mods&(protocol.ModCtrl|protocol.ModAlt|protocol.ModShift)) == (protocol.ModCtrl|protocol.ModAlt|protocol.ModShift) {
+			if d.cb.OnEmergencyEscape != nil {
+				go d.cb.OnEmergencyEscape()
+			}
+			return 1
+		}
+		if hid := protocol.WinVKToHID(uint16(kb.VkCode)); hid != protocol.HIDNone && d.cb.OnCapturedKey != nil {
+			d.cb.OnCapturedKey(hid, down, mods)
+		}
+		return 1
+	}
+
+	r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+	return r
+}
+
+func currentWinModMask() uint16 {
+	var m uint16
+	keyDown := func(vk uintptr) bool {
+		r, _, _ := procGetAsyncKeyState.Call(vk)
+		return r&0x8000 != 0
+	}
+	if keyDown(0x10) {
+		m |= protocol.ModShift
+	}
+	if keyDown(0x11) {
+		m |= protocol.ModCtrl
+	}
+	if keyDown(0x12) {
+		m |= protocol.ModAlt
+	}
+	if keyDown(0x5B) || keyDown(0x5C) {
+		m |= protocol.ModMeta
+	}
+	return m
+}
+
+func codeToEdge(code int32) identity.Edge {
+	switch code {
+	case 1:
+		return identity.EdgeLeft
+	case 2:
+		return identity.EdgeRight
+	case 3:
+		return identity.EdgeTop
+	case 4:
+		return identity.EdgeBottom
+	default:
+		return ""
+	}
+}
+
+func max1(v int) int {
+	if v < 1 {
+		return 1
+	}
+	return v
+}

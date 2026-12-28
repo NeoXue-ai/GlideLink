@@ -1,0 +1,127 @@
+package app
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/NeoXue-ai/GlideLink/internal/clipboard"
+	"github.com/NeoXue-ai/GlideLink/internal/identity"
+	"github.com/NeoXue-ai/GlideLink/internal/platform/mock"
+	"github.com/NeoXue-ai/GlideLink/internal/protocol"
+	"github.com/NeoXue-ai/GlideLink/internal/topology"
+)
+
+func TestFullDualPeerEndToEndWorkflow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	drvA := mock.New(1920, 1080)
+	drvB := mock.New(2560, 1440)
+	recvDirB := t.TempDir()
+
+	engA, err := New(Config{DataDir: t.TempDir(), DisableMDNS: true, Driver: drvA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engB, err := New(Config{DataDir: t.TempDir(), DisableMDNS: true, Driver: drvB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = engB.Store().UpdateSettings(func(s *identity.Settings) {
+		s.ReceiveDir = recvDirB
+	})
+
+	if err := engA.Start(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := engB.Start(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer engA.Stop()
+	defer engB.Stop()
+
+	// 1. Live 6-digit PIN pairing A -> B
+	if err := engA.StartOutgoingPair("127.0.0.1", engB.ControlPort()); err != nil {
+		t.Fatalf("StartOutgoingPair: %v", err)
+	}
+	var pin string
+	waitFor(t, 3*time.Second, func() bool {
+		if req := engB.Transport().PendingPair(); req != nil {
+			pin = req.PIN
+			return true
+		}
+		return false
+	}, "peer B PIN prompt")
+
+	if _, err := engA.SubmitOutgoingPIN(pin); err != nil {
+		t.Fatalf("SubmitOutgoingPIN: %v", err)
+	}
+
+	// Wait for automatic TLS 1.3 connection + reciprocal topology sync (A right -> B left)
+	waitFor(t, 3*time.Second, func() bool {
+		_, okA := engA.Transport().Session(engB.Store().DeviceID())
+		_, okB := engB.Transport().Session(engA.Store().DeviceID())
+		return okA && okB && engB.Store().Settings().EdgeLinks[identity.EdgeLeft] == engA.Store().DeviceID()
+	}, "mutual TLS connect & reciprocal topology sync")
+
+	// 2. Mouse glide from A's right edge -> B's left edge + keyboard forwarding
+	drvA.Callbacks.OnEdgeHit(identity.EdgeRight, 0.5)
+	waitFor(t, 2*time.Second, func() bool {
+		return engA.Snapshot().Topology.Mode == topology.ModeControllingRemote &&
+			engB.Snapshot().Topology.Mode == topology.ModeControlledByRemote
+	}, "remote screen entry")
+
+	drvA.Callbacks.OnCapturedKey(protocol.HIDC, true, protocol.ModMeta)
+	waitFor(t, 2*time.Second, func() bool {
+		_, _, _, _, keys, _, _ := drvB.Snapshot()
+		return len(keys) == 1 && keys[0].HID == protocol.HIDC && keys[0].Down
+	}, "key injection on peer B")
+
+	// 3. Touch-to-drive physical reclaim on B
+	drvB.Callbacks.OnPhysicalActivity()
+	waitFor(t, 2*time.Second, func() bool {
+		return engA.Snapshot().Topology.Mode == topology.ModeLocal &&
+			engB.Snapshot().Topology.Mode == topology.ModeLocal
+	}, "physical activity reclaim")
+
+	// 4. Universal clipboard text sync A -> B (zero echo)
+	drvA.Callbacks.OnClipboardChanged(clipboard.Content{Kind: clipboard.KindText, Text: "丝滑互联测试"})
+	waitFor(t, 2*time.Second, func() bool {
+		_, _, _, _, _, clip, _ := drvB.Snapshot()
+		return clip != nil && clip.Kind == clipboard.KindText && clip.Text == "丝滑互联测试"
+	}, "clipboard text sync A->B")
+
+	// 5. Edge drag-and-drop nested folder + file A -> B
+	srcDir := t.TempDir()
+	folder := filepath.Join(srcDir, "DesignAssets")
+	_ = os.MkdirAll(folder, 0o755)
+	_ = os.WriteFile(filepath.Join(folder, "logo.svg"), []byte("<svg>GlideLink</svg>"), 0o644)
+
+	drvA.Callbacks.OnEdgeFilesDropped(identity.EdgeRight, 0.4, []string{folder})
+	waitFor(t, 4*time.Second, func() bool {
+		_, _, _, _, _, clip, card := drvB.Snapshot()
+		return card != nil && card.Status == "completed" && len(card.SavedPaths) == 1 &&
+			clip != nil && clip.Kind == clipboard.KindFiles && len(clip.Files) == 1
+	}, "edge drag-and-drop completion, clipboard injection, and floating pill")
+
+	_, _, _, _, _, _, card := drvB.Snapshot()
+	gotSVG, err := os.ReadFile(filepath.Join(card.SavedPaths[0], "logo.svg"))
+	if err != nil || string(gotSVG) != "<svg>GlideLink</svg>" {
+		t.Fatalf("received folder file mismatch: %q err=%v", string(gotSVG), err)
+	}
+}
+
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
