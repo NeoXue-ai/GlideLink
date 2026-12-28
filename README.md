@@ -1,122 +1,203 @@
 <div align="center">
 
-<img src="packaging/assets/icon.png" width="112" height="112" alt="GlideLink Logo" />
+<img src="packaging/assets/icon.png" width="116" height="116" alt="GlideLink Logo" />
 
 # GlideLink
 
-**零依赖、全对等、同 Wi-Fi 开箱即用的跨屏鼠键共享与极光穿屏传文件工具**
+**Zero-dependency, symmetric peer-to-peer mouse & keyboard sharing, 60fps dual-screen aurora edge file transfer, and universal clipboard on the same Wi-Fi.**
 
-Zero-dependency, symmetric peer-to-peer mouse & keyboard sharing, synchronized 60fps aurora edge drag-and-drop file transfer, and universal clipboard across **macOS ↔ Windows**, **macOS ↔ macOS**, and **Windows ↔ Windows** on the same Wi-Fi.
+**English** · [简体中文](README_zh.md)
 
-[![Release](https://img.shields.io/github/v/release/NeoXue-ai/GlideLink?style=flat-square&color=0ea5e9)](https://github.com/NeoXue-ai/GlideLink/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/NeoXue-ai/GlideLink?style=flat-square&color=0ea5e9)](https://github.com/NeoXue-ai/GlideLink/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
-[![Zero Go Deps](https://img.shields.io/badge/Go%20Dependencies-0-8b5cf6?style=flat-square)](go.mod)
+[![Go Dependencies: 0](https://img.shields.io/badge/Go%20Dependencies-0-8b5cf6?style=flat-square)](go.mod)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows-3b82f6?style=flat-square)](https://github.com/NeoXue-ai/GlideLink/releases/latest)
 
-[立即下载 Releases](https://github.com/NeoXue-ai/GlideLink/releases/latest) · [3 步上手](#3-步快速上手) · [源码构建](#从源码一键构建) · [架构一览](#源码架构)
+[Download Latest](https://github.com/NeoXue-ai/GlideLink/releases/latest) · [Features](#key-features) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Build from Source](#build-from-source) · [FAQ](#faq)
 
 </div>
 
 ---
 
-## 快速下载
+## Why GlideLink?
 
-前往 [GitHub Releases](https://github.com/NeoXue-ai/GlideLink/releases/latest) 下载对应系统的独立安装包，**无需安装 Homebrew、VC++ 运行库、Python、Node 或任何外部插件**：
+Sharing a mouse, keyboard, clipboard, and files between **macOS ↔ Windows**, **macOS ↔ macOS**, or **Windows ↔ Windows** shouldn't require juggling multiple apps, installing runtimes, editing config files, or fighting rigid server/client roles.
 
-| 平台 | 文件 | 安装方式 |
+GlideLink is a single self-contained native application built purely on the **Go standard library** plus native OS APIs (**Cocoa / CoreGraphics / WebKit** on macOS, **pure-Go Win32 DLLs** with zero CGo on Windows):
+
+| Dimension | GlideLink |
+| :--- | :--- |
+| **Installation** | 1 file per OS (`.dmg` on macOS, single standalone `.exe` on Windows) — zero Homebrew, VC++ Redist, Python, or Node |
+| **Topology** | True symmetric P2P — touch either computer's mouse to take control immediately; supports Mac↔Win, Mac↔Mac, Win↔Win |
+| **Latency** | Encrypted **AES-256-GCM UDP** mouse fast-path (250Hz / 4ms) + QoS (`DSCP EF` / macOS `SO_NET_SERVICE_TYPE_VO`) + automatic wired/Thunderbolt upgrade |
+| **Drag & Drop** | Native OS drop portals (zero macOS `-21` sandbox errors) with **synchronized 60fps dual-screen aurora FX**, unlimited file & folder streaming |
+| **Security** | One-time 6-digit PIN bound to both devices' ECDSA P-256 cert fingerprints; all traffic encrypted with **mTLS 1.3** & **AES-256-GCM** |
+| **Footprint** | ~5–8 MB binary, ~20 MB RAM on Windows, **0% idle CPU** |
+
+---
+
+## Download
+
+Grab the prebuilt binaries from [GitHub Releases](https://github.com/NeoXue-ai/GlideLink/releases/latest):
+
+| Platform | Binary | Install |
 | :--- | :--- | :--- |
-| **macOS** (Apple Silicon) | `GlideLink-macOS-arm64.dmg` | 打开 DMG，拖入「应用程序」双击运行 |
-| **Windows** (x64) | `GlideLink-Windows-x64.exe` | 零依赖单文件，直接双击运行 |
-| **Windows** (ARM64) | `GlideLink-Windows-arm64.exe` | 零依赖单文件，直接双击运行 |
+| **macOS** (Apple Silicon) | `GlideLink-macOS-arm64.dmg` | Open DMG, drag `GlideLink.app` into `Applications`, and launch |
+| **Windows** (x64) | `GlideLink-Windows-x64.exe` | Double-click directly — zero dependencies, no installer required |
+| **Windows** (ARM64) | `GlideLink-Windows-arm64.exe` | Double-click directly — zero dependencies, no installer required |
+| **Checksums** | `SHA256SUMS.txt` | Verify integrity with `shasum -a 256 -c SHA256SUMS.txt` |
 
 ---
 
-## 核心特性
+## Key Features
 
-### 1. 丝滑无感的对称跨屏鼠键共享
-* **全对等架构，谁摸鼠标谁主导**：不区分死板的服务端/客户端，支持 **Mac ↔ Windows**、**Mac ↔ Mac**、**Windows ↔ Windows** 任意组合；触碰被控设备自己的鼠标/触控板即可瞬间收回本地控制权。
-* **本机光标彻底隐藏，杜绝双光标同动**：
-  * macOS 启用后台光标隐藏与立即解耦，并内置三层自愈光标锁（拦截远程态多指触控板手势，防止三指平移翻页意外解锁本机光标）。
-  * Windows 采用隐形顶层无光标锚点窗口（`WS_EX_LAYERED` + `WM_SETCURSOR`），既完全隐藏本机光标，又完整保留外接鼠标与笔记本 Precision Touchpad 原生手感。
-* **针对 Wi-Fi 深度优化，告别卡顿与回弹**：
-  * **加密 UDP 极速鼠标通道（AES-256-GCM）**：复用 mTLS 1.3 握手导出密钥建立独立加密 UDP 通道（端口 `41893`），以累积位移序号传输，彻底消除 Wi-Fi 偶发丢包时的 TCP 队头阻塞与漂移；点击前自动幂等同步光标位置，防火墙受限时无缝降级 TCP。
-  * **250Hz（4ms）低延迟节拍 + QoS 语音级优先标记**：空闲 0% CPU 唤醒，首像素 0ms 瞬发，套接字标记 `DSCP EF` 与 macOS `SO_NET_SERVICE_TYPE_VO`，并配合接收端内存虚拟光标消除橡皮筋回弹。
-  * **多网卡自动择优**：同时存在 Wi-Fi 与网线 / 雷电直连时自动并行测速并切换至最低延迟链路，控制面板实时显示 `UDP 极速 · X.Xms`。
-  * 自动按两台屏幕分辨率做 HiDPI 比例换算，并支持跨系统智能映射 `Cmd ↔ Ctrl`。
-  * 紧急脱离控制热键：`Ctrl + Alt/Option + Shift + Esc`。
+### 1. Ultra-Low-Latency Symmetric Mouse & Keyboard Sharing
+* **True Peer-to-Peer ("Touch-to-Drive")**: No fixed server/client split. Glide across any bound screen edge (left / right / top / bottom) from either machine; touching the controlled machine's own mouse or trackpad instantly reclaims local control.
+* **Encrypted UDP Fast-Path (`41893/UDP`)**: Derives an **AES-256-GCM** session key directly from the mTLS 1.3 handshake via RFC 8446 `ExportKeyingMaterial` with deterministic directional nonces. Streams compact 48-byte cumulative displacement packets (`epoch + moveSeq + cumX/cumY`) so Wi-Fi packet loss never triggers TCP head-of-line stalls or cursor drift. Automatically falls back to TCP if UDP is blocked.
+* **Idempotent Pre-Click Sync & 250Hz Pacer**: Idle CPU stays at 0%; the very first pixel of motion fires in 0ms; sustained motion paces at **250Hz (4ms)** over UDP (125Hz on TCP fallback); clicks and scroll wheels flush an idempotent TCP cursor sync beforehand with zero double-counting.
+* **QoS Priority & Multi-NIC Auto-Upgrade**: Tags interactive sockets with `DSCP EF (0xB8)` and macOS `SO_NET_SERVICE_TYPE_VO` for Wi-Fi WMM priority. Automatically discovers all active physical NICs (skipping VPN/VM adapters) and upgrades seamlessly to Ethernet or Thunderbolt Bridge when plugged in.
+* **Clean Local Cursor Hiding & Self-Healing Lock**:
+  * **macOS**: Uses `SetsCursorInBackground` + synchronous `CGAssociateMouseAndMouseCursorPosition(false)` without center-screen warps, plus a 3-layer self-healing lock that swallows multi-finger trackpad gestures during remote control so 3-finger swipes never unlock the local cursor.
+  * **Windows**: Uses an invisible topmost NULL-cursor capture window (`WS_EX_LAYERED` + `WM_SETCURSOR`) that hides the Windows cursor cleanly while preserving native USB mouse and Precision Touchpad ergonomics.
+* **Cross-OS Polish**: Automatic HiDPI coordinate scaling across mismatched displays, optional smart `Cmd ↔ Ctrl` shortcut mapping, and an always-available emergency escape hotkey (`Ctrl + Alt/Option + Shift + Esc`).
 
-### 2. 双屏同步 60fps 极光传送门穿屏传文件
-* **一拖即亮，双屏实时联动**：在一台设备拖起文件时，两台设备的相邻屏幕边缘**同时点亮 60fps 纯极光光幕与星尘粒子流**，实时镜像追踪光标高度；松手瞬间双屏同时绽放能量冲击波，随后光标无缝滑入对端屏幕。
-* **双通道隔离，传大文件绝不卡鼠标**：控制与鼠键走低延迟 `TCP_NODELAY` TLS 1.3 通道（端口 `41891`），文件与文件夹走独立 256KB 分块流式 TLS 1.3 通道（端口 `41892`），无大小限制，完整保留嵌套文件夹目录树。
-* **原生系统拖拽接口 + 悬浮文件胶囊**：
-  * 彻底绕开旧方案在 macOS 上的 `-21` 沙盒拖拽报错。
-  * 接收端自动原子落盘（默认桌面，重名自动追加 `(2)` 防覆盖）、自动写入系统剪贴板（直接 `Cmd+V / Ctrl+V`），并在光标旁弹出暗玻璃悬浮文件卡——**可直接从卡片把刚收到的文件拖进微信、浏览器或任意文件夹**。
-  * 也支持直接把文件拖到控制面板里的设备卡片上发送。
+### 2. Synchronized 60fps Dual-Screen Aurora Edge File Transfer
+* **Dual-Screen Synchronized Portals**: Dragging a file immediately illuminates **pure feathered 60fps aurora light portals** simultaneously on both screens' adjoining edges, mirroring cursor height in real time; releasing fires a synchronized dual-screen shockwave burst and glides your cursor right onto the receiving machine.
+* **Isolated Bulk Streaming (`41892/TCP`)**: Files and nested folders stream in 256KB chunks over a dedicated mTLS 1.3 connection — saturating LAN bandwidth without ever stuttering mouse or keyboard input.
+* **Native OS Drop & Floating File Pill**:
+  * Uses legal Cocoa `NSDraggingDestination` on macOS and `WM_DROPFILES` on Windows (completely avoiding macOS `-21` sandbox extension failures).
+  * Atomically saves incoming files to your Desktop (or custom receive folder) with collision-safe `(2)` suffixes, loads them into the system clipboard for immediate `Cmd+V / Ctrl+V`, and pops a dark-glass floating pill beside the cursor so you can **drag received files straight into WeChat, Slack, browsers, or any folder**.
+  * Also supports dropping files directly onto peer cards in the control panel.
 
-### 3. 通用剪贴板无缝同步
-* 复制**文本、高清截图（Retina PNG ↔ Windows 24-bit DIB）、文件与文件夹**自动同步到对面电脑。
-* 内置像素级规范哈希防回环守卫与输入法剪贴板缓存过滤，彻底杜绝反复回传与剪贴板闪烁。
+### 3. Universal Anti-Echo Clipboard
+* Automatically syncs **UTF-8 text**, **Retina PNG ↔ Windows 24-bit DIB screenshots**, and **files/folders** across connected machines.
+* Canonical decoded RGBA pixel hashing + post-write guard + IME scratch-cache filtering completely eliminate clipboard echo loops.
 
-### 4. 同 Wi-Fi 零配置发现、端到端加密与一键自启
-* **同 Wi-Fi 自动发现 + 一次 6 位码永久免密**：首次连接只需核对一次 6 位数字配对码，绑定双端 ECDSA P-256 证书指纹（mTLS 1.3 加密）；后续换 IP、休眠、重启全部自动秒连。
-* **暗夜极光原生控制面板 + 单实例秒唤起**：后台驻留菜单栏 / 系统托盘，再次双击应用图标或点击托盘即可唤起控制面板；内置**开机自动静默启动**开关，无需任何外部脚本。
-
----
-
-## 3 步快速上手
-
-1. **同时打开 GlideLink**：在连在同一个 Wi-Fi 下的两台电脑上运行 GlideLink。
-   * **macOS**：首次打开按面板提示点击「去开启」，在 `系统设置 → 隐私与安全性 → 辅助功能` 中勾选 `GlideLink`（如升级覆盖安装后系统未自动刷新权限，删除列表旧项后重新添加即可）。
-   * **Windows**：如果看不到对面设备，点击面板「偏好与诊断」里的**「一键放行」**防火墙按钮即可。
-2. **输入 6 位码完成配对**：在任意一台电脑点击发现到的对方设备「配对连接」，输入对面屏幕上显示的 6 位数字（仅需一次）。
-3. **设定屏幕相对位置**：在「屏幕空间布局」点选左 / 右 / 上 / 下绑定对方屏幕（自动双向同步，一端设右侧，对面自动设左侧），勾选「开机自动静默启动」即可长期无感使用。
+### 4. Dark-Obsidian Control Panel & Zero-Friction Operations
+* **Auto-Discovery & One-Time Pairing**: Finds peers automatically on the same LAN (`41890/UDP`), pairs once via a 6-digit PIN bound to both TLS certificates, and reconnects automatically after sleep, reboot, or DHCP IP changes.
+* **Single-Instance Focus**: Runs quietly in the macOS menu bar or Windows system tray; clicking the app icon again immediately surfaces and focuses the control panel.
+* **Live Telemetry & Built-In Autostart**: Shows live link mode and RTT (`UDP · 2.4ms`) per peer, interactive 3×3 spatial desk layout, live diagnostic logs, and a one-click start-on-login toggle (macOS LaunchAgent / Windows `HKCU\...\Run`).
 
 ---
 
-## 从源码一键构建
+## Quick Start
 
-项目采用纯 Go 标准库 + 原生系统接口（**零任何第三方 Go 依赖**），在 macOS 上一条命令即可编出 macOS 与 Windows 全平台产物：
+1. **Launch on Both Devices**: Open `GlideLink` on two or more macOS / Windows computers connected to the same Wi-Fi or LAN.
+   * **macOS**: Click **Grant Permission** in the panel and enable `GlideLink` in `System Settings → Privacy & Security → Accessibility`.
+   * **Windows**: If peers aren't discovered automatically, open **Settings & Diagnostics** and click **Allow Firewall** once.
+2. **Pair Once (6-Digit PIN)**: Click **Pair** on a discovered device and enter the 6-digit code displayed on the other screen.
+3. **Arrange Screens & Glide**: Click Left / Right / Top / Bottom in the spatial desk diagram (automatically mirrors to the other device), optionally enable **Start on Login**, and start gliding across screens.
+
+### Tips for Even Lower Latency
+* **Use 5 GHz / 6 GHz Wi-Fi**: Switching both devices from 2.4 GHz to 5 GHz typically drops LAN RTT from ~10ms to **2–3ms** and boosts file transfers 5×.
+* **Plug in Ethernet or a Thunderbolt / USB4 Cable**: GlideLink automatically probes multiple physical NICs and seamlessly upgrades to the lowest-latency link (**0.2–0.5ms**, indistinguishable from a physically wired mouse, with up to **1–2+ GB/s** file transfers over Thunderbolt Bridge).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph PeerA["Peer A (macOS / Windows)"]
+    OA["OS Native Driver\n(EventTap / Win32 Hooks + 60fps Aurora FX)"]
+    EA["Symmetric Engine\n(250Hz Pacer · Topology · Clipboard Guard)"]
+    OA <--> EA
+  end
+
+  subgraph PeerB["Peer B (macOS / Windows)"]
+    EB["Symmetric Engine\n(Idempotent Sync · Transfer · Clipboard)"]
+    OB["OS Native Driver\n(Input Injection + Floating File Pill)"]
+    EB <--> OB
+  end
+
+  EA <== "41893/UDP · AES-256-GCM\nCumulative Mouse Fast-Path (DSCP EF)" ==> EB
+  EA <== "41891/TCP · mTLS 1.3 (TCP_NODELAY)\nClicks · Keys · Edge FX · Control" ==> EB
+  EA <== "41892/TCP · mTLS 1.3\n256KB Chunked File/Folder Stream" ==> EB
+  EA -. "41890/UDP · LAN Multi-NIC Discovery" .- EB
+```
+
+### Network Ports
+
+| Port | Protocol | Encryption | Purpose |
+| :---: | :---: | :--- | :--- |
+| `41890` | UDP | Signed identity beacon | Multi-NIC same-LAN auto-discovery |
+| `41891` | TCP | mTLS 1.3 (`TCP_NODELAY`, `DSCP EF`) | Pairing, clicks, keyboard, wheel, pre-click sync, edge FX, text clipboard |
+| `41892` | TCP | mTLS 1.3 | Isolated 256KB chunked file, folder, and screenshot bulk stream |
+| `41893` | UDP | AES-256-GCM (`DSCP EF`, `SO_NET_SERVICE_TYPE_VO`) | 250Hz cumulative mouse fast-path & live RTT probe (auto TCP fallback) |
+
+### Project Structure
+
+```text
+GlideLink/
+├── cmd/glidelink/          # Unified entrypoint, single-instance focus, OS wiring, Windows PE icons (.syso)
+├── internal/
+│   ├── app/                # Symmetric P2P orchestrator, 250Hz UDP pacer, dual-screen FX sync & E2E tests
+│   ├── autostart/          # Native macOS LaunchAgent & Windows Registry start-on-login
+│   ├── clipboard/          # Canonical RGBA pixel hashing & anti-echo clipboard guard
+│   ├── discovery/          # Pure-Go multi-NIC LAN broadcast discovery & parallel RTT link selector
+│   ├── identity/           # Persistent UUID, ECDSA P-256 TLS 1.3 cert, trust store & settings
+│   ├── platform/
+│   │   ├── darwin/         # Native Cocoa / CoreGraphics / WKWebView / 60fps Aurora FX bridge
+│   │   ├── windows/        # Pure-Go Win32 DLL driver, OLE drag-out & 32-bit layered Aurora renderer
+│   │   └── mock/           # Deterministic in-memory driver for automated tests
+│   ├── protocol/           # Compact binary wire frames, USB HID & smart Cmd↔Ctrl mapping
+│   ├── topology/           # Symmetric screen-edge transition & touch-to-drive reclaim state machine
+│   ├── transfer/           # 256KB chunked multi-file/folder streaming (path-safe + atomic rename)
+│   ├── transport/          # Dual-channel mTLS 1.3, RFC 8446 UDP fast-path & OS QoS socket tagging
+│   └── ui/                 # Embedded dark-obsidian control panel, token auth & SSE live updates
+└── packaging/
+    ├── assets/             # Master icon assets for macOS, Windows, UI & docs
+    ├── gen-win-rsrc.go     # Zero-dependency pure-Go Windows COFF .syso multi-res icon generator
+    ├── macos/Info.plist    # macOS bundle metadata
+    └── build-all.sh        # One-command race tests, vet, icon generation & cross-platform packaging
+```
+
+---
+
+## Build from Source
+
+Requires **Go 1.24+** (tested on Go 1.26) on macOS to cross-build all platforms in one command with **zero third-party Go modules**:
 
 ```bash
+git clone https://github.com/NeoXue-ai/GlideLink.git
+cd GlideLink
 chmod +x packaging/build-all.sh
 ./packaging/build-all.sh
 ```
 
-构建前自动运行全部竞态单元测试（`go test -race ./...`）与 Windows 静态检查（`go vet`），产物输出在 `dist/`：
-
-* `dist/GlideLink.app` / `dist/GlideLink-macOS-arm64.dmg`
-* `dist/GlideLink-Windows-x64.exe` / `dist/GlideLink-Windows-arm64.exe`
+`build-all.sh` automatically runs `go test -race ./...`, `GOOS=windows go vet ./...`, generates `.icns` and `.syso` icons, and outputs everything to `dist/`:
+* `dist/GlideLink.app` & `dist/GlideLink-macOS-arm64.dmg`
+* `dist/GlideLink-Windows-x64.exe` & `dist/GlideLink-Windows-arm64.exe`
 * `dist/SHA256SUMS.txt`
 
 ---
 
-## 源码架构
+## FAQ
 
-```text
-GlideLink/
-├── cmd/glidelink/          # 统一入口、单实例唤起、原生 OS 驱动装配与 Windows 图标资源
-├── internal/
-│   ├── app/                # 对等核心编排器、125Hz 输入节流、双屏特效同步与集成测试
-│   ├── autostart/          # 内置 macOS LaunchAgent / Windows 注册表开机自启
-│   ├── clipboard/          # 跨平台剪贴板规范像素哈希与防回环守卫
-│   ├── discovery/          # 纯 Go 局域网广播同 Wi-Fi 自动发现（UDP 41890）
-│   ├── identity/           # 持久设备身份、ECDSA P-256 TLS 1.3 证书与信任库
-│   ├── platform/
-│   │   ├── darwin/         # macOS 原生 Cocoa / CoreGraphics / WKWebView / 60fps 极光特效驱动
-│   │   ├── windows/        # Windows 纯 Go Win32 DLL 原生驱动 + 32 位透明极光渲染器（零 CGo）
-│   │   └── mock/           # 自动化端到端测试驱动
-│   ├── protocol/           # 二进制输入帧、边缘特效同步帧、USB HID 与跨系统键位映射
-│   ├── topology/           # 对等屏幕边界与物理接管状态机
-│   ├── transfer/           # 256KB 分块流式文件/文件夹直传引擎（防路径穿越 + 原子落盘）
-│   ├── transport/          # 双通道 mTLS 1.3 传输（41891/41892）与 6 位码配对握手
-│   └── ui/                 # 内嵌暗夜极光 HTML/CSS/JS 控制面板、SSE 实时推送与诊断接口
-└── packaging/
-    ├── assets/             # 全平台官方高分应用图标源文件
-    ├── gen-win-rsrc.go     # 零依赖纯 Go Windows PE 多分辨率图标资源 (.syso) 生成器
-    ├── macos/Info.plist    # macOS 应用元数据配置
-    └── build-all.sh        # 全平台一键测试、图标生成与打包脚本
+<details>
+<summary><b>macOS says "GlideLink is damaged" or blocks opening an ad-hoc signed app</b></summary>
+
+Open-source releases are ad-hoc signed rather than notarized with a paid Apple Developer ID. Remove the download quarantine attribute once in Terminal:
+
+```bash
+xattr -cr /Applications/GlideLink.app
 ```
+</details>
+
+<details>
+<summary><b>After upgrading GlideLink.app on macOS, cursor cannot cross from Mac to Windows</b></summary>
+
+Because ad-hoc binaries change their code signature hash on update, macOS TCC may keep the old entry cached. Open `System Settings → Privacy & Security → Accessibility`, select the old `GlideLink` entry, click **`-`** to remove it, then click **`+`** to re-add `/Applications/GlideLink.app` (toggling the switch off/on alone does not refresh the hash).
+</details>
+
+<details>
+<summary><b>How do I force-release cursor control immediately?</b></summary>
+
+Press **`Ctrl + Alt + Shift + Esc`** (Windows) or **`Ctrl + Option + Shift + Esc`** (macOS), or simply move the physical mouse/trackpad on the controlled computer.
+</details>
+
+---
 
 ## License
 
-MIT
+[MIT](LICENSE)
