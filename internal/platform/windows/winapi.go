@@ -48,25 +48,36 @@ const (
 	wmAppStop          = 0x8007
 	wmAppSetClipboard  = 0x8008
 	wmAppCaptureState  = 0x8009
+	wmAppEdgeFX        = 0x800A
 
 	htClient     = 1
 	maNoActivate = 3
 
-	wsPopup     = 0x80000000
-	wsVisible   = 0x10000000
-	wsExTopmost = 0x00000008
-	wsExAccept  = 0x00000010
-	wsExToolWin = 0x00000080
-	wsExLayered = 0x00080000
-	wsExNoAct   = 0x08000000
+	wsPopup         = 0x80000000
+	wsVisible       = 0x10000000
+	wsExTopmost     = 0x00000008
+	wsExAccept      = 0x00000010
+	wsExTransparent = 0x00000020
+	wsExToolWin     = 0x00000080
+	wsExLayered     = 0x00080000
+	wsExNoAct       = 0x08000000
 
 	swHide         = 0
 	swShowNoActive = 4
+	swpNoSize      = 0x0001
+	swpNoMove      = 0x0002
 	swpNoActivate  = 0x0010
 	swpShowWindow  = 0x0040
 	hwndTopmost    = ^uintptr(0) // (HWND)-1
 
-	lwaAlpha = 0x00000002
+	lwaAlpha     = 0x00000002
+	ulwAlpha     = 0x00000002
+	acSrcOver    = 0x00
+	acSrcAlpha   = 0x01
+	dibRGBColors = 0
+	biRGB        = 0
+
+	timerIDEdgeFX = 2
 
 	smCxScreen = 0
 	smCyScreen = 1
@@ -176,6 +187,9 @@ var (
 	procIsClipboardFormatAvailable    = user32.NewProc("IsClipboardFormatAvailable")
 	procMapVirtualKeyW                = user32.NewProc("MapVirtualKeyW")
 	procSetCursor                     = user32.NewProc("SetCursor")
+	procUpdateLayeredWindow           = user32.NewProc("UpdateLayeredWindow")
+	procGetDC                         = user32.NewProc("GetDC")
+	procReleaseDC                     = user32.NewProc("ReleaseDC")
 
 	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 	procGlobalAlloc      = kernel32.NewProc("GlobalAlloc")
@@ -197,7 +211,9 @@ var (
 	procCreateFontW      = gdi32.NewProc("CreateFontW")
 	procSelectObject     = gdi32.NewProc("SelectObject")
 	procCreateRoundRectRgn = gdi32.NewProc("CreateRoundRectRgn")
-	procSetWindowRgn     = user32.NewProc("SetWindowRgn")
+	procCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC           = gdi32.NewProc("DeleteDC")
+	procSetWindowRgn       = user32.NewProc("SetWindowRgn")
 
 	procOleInitialize   = ole32.NewProc("OleInitialize")
 	procOleUninitialize = ole32.NewProc("OleUninitialize")
@@ -316,6 +332,23 @@ type dropFiles struct {
 	Pt     point
 	FNC    int32
 	FWide  int32
+}
+
+type sizeStruct struct {
+	Cx int32
+	Cy int32
+}
+
+type blendFunction struct {
+	BlendOp             byte
+	BlendFlags          byte
+	SourceConstantAlpha byte
+	AlphaFormat         byte
+}
+
+type bitmapInfo struct {
+	BmiHeader bitmapInfoHeader
+	BmiColors [1]uint32
 }
 
 func rgb(r, g, b byte) uintptr {

@@ -39,6 +39,9 @@ void gl_darwin_set_clipboard_text(const char *utf8);
 void gl_darwin_set_clipboard_png(const void *bytes, int length);
 void gl_darwin_set_clipboard_files(const char **paths, int count);
 
+// Synchronized Aurora Edge Portal FX (phase: 0=idle, 1=armed, 2=hover, 3=burst)
+void gl_darwin_set_edge_fx(int edgeBit, float normPos, int phaseCode, bool isReceive, const char *peerName);
+
 // Floating file pill
 void gl_darwin_show_floating_card(
     const char *title,
@@ -63,6 +66,7 @@ void gl_darwin_update_tray_title(int connectedCount, bool transferring);
 // Go callbacks invoked from Objective-C (non-const to match cgo //export signatures)
 extern void goDarwinEdgeHit(int edgeBit, float normPos);
 extern void goDarwinEdgeFilesDropped(int edgeBit, float normPos, char *joinedPaths);
+extern void goDarwinLocalEdgeDragFX(int edgeBit, float normPos, int phaseCode);
 extern void goDarwinCapturedMouseRel(int16_t dx, int16_t dy);
 extern void goDarwinCapturedMouseButton(uint8_t button, int down);
 extern void goDarwinCapturedMouseWheel(int16_t dx, int16_t dy);

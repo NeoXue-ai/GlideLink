@@ -94,7 +94,15 @@ func TestFullDualPeerEndToEndWorkflow(t *testing.T) {
 		return clip != nil && clip.Kind == clipboard.KindText && clip.Text == "丝滑互联测试"
 	}, "clipboard text sync A->B")
 
-	// 5. Edge drag-and-drop nested folder + file A -> B
+	// 5. Synchronized dual-screen EdgeDragFX + drag-and-drop nested folder A -> B
+	drvA.Callbacks.OnLocalEdgeDragFX(identity.EdgeRight, 0.42, "hover")
+	waitFor(t, 2*time.Second, func() bool {
+		fxA := drvA.EdgeFX()
+		fxB := drvB.EdgeFX()
+		return fxA != nil && fxA.Edge == identity.EdgeRight && fxA.Phase == "hover" && fxA.Direction == "send" &&
+			fxB != nil && fxB.Edge == identity.EdgeLeft && fxB.Phase == "hover" && fxB.Direction == "receive"
+	}, "dual-screen synchronized edge drag FX")
+
 	srcDir := t.TempDir()
 	folder := filepath.Join(srcDir, "DesignAssets")
 	_ = os.MkdirAll(folder, 0o755)
@@ -102,10 +110,13 @@ func TestFullDualPeerEndToEndWorkflow(t *testing.T) {
 
 	drvA.Callbacks.OnEdgeFilesDropped(identity.EdgeRight, 0.4, []string{folder})
 	waitFor(t, 4*time.Second, func() bool {
+		fxA := drvA.EdgeFX()
+		fxB := drvB.EdgeFX()
 		_, _, _, _, _, clip, card := drvB.Snapshot()
-		return card != nil && card.Status == "completed" && len(card.SavedPaths) == 1 &&
+		return fxA != nil && fxA.Phase == "burst" && fxB != nil && fxB.Phase == "burst" &&
+			card != nil && card.Status == "completed" && len(card.SavedPaths) == 1 &&
 			clip != nil && clip.Kind == clipboard.KindFiles && len(clip.Files) == 1
-	}, "edge drag-and-drop completion, clipboard injection, and floating pill")
+	}, "edge drag-and-drop burst FX, completion, clipboard injection, and floating pill")
 
 	_, _, _, _, _, _, card := drvB.Snapshot()
 	gotSVG, err := os.ReadFile(filepath.Join(card.SavedPaths[0], "logo.svg"))

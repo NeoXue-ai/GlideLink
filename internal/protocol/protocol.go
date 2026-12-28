@@ -32,6 +32,7 @@ const (
 	MsgTransferOffer  uint8 = 0x30
 	MsgTransferCancel uint8 = 0x31
 	MsgTransferAck    uint8 = 0x32
+	MsgEdgeDragFX     uint8 = 0x33
 	MsgTopologySync   uint8 = 0x40
 	MsgPing           uint8 = 0x50
 	MsgPong           uint8 = 0x51
@@ -270,4 +271,12 @@ type TransferAckPayload struct {
 	OK         bool     `json:"ok"`
 	Error      string   `json:"error,omitempty"`
 	SavedPaths []string `json:"savedPaths,omitempty"`
+}
+
+// EdgeDragFXPayload synchronizes glowing edge portal visuals across both screens in real time.
+type EdgeDragFXPayload struct {
+	Edge    string  `json:"edge"`           // edge on the RECEIVER's screen ("left","right","top","bottom")
+	NormPos float32 `json:"normPos"`        // 0.0 .. 1.0 along the edge (tracks dragged cursor height)
+	Phase   string  `json:"phase"`          // "idle" | "armed" | "hover" | "burst"
+	Peer    string  `json:"peer,omitempty"` // sender device name
 }

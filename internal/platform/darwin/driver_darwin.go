@@ -133,6 +133,17 @@ func (d *Driver) SetClipboard(content clipboard.Content) error {
 	return nil
 }
 
+func (d *Driver) SetEdgeFX(state platform.EdgeFXState) {
+	edgeBit := edgeToBit(state.Edge)
+	phaseCode := phaseToCode(state.Phase)
+	var cPeer *C.char
+	if state.PeerName != "" {
+		cPeer = C.CString(state.PeerName)
+		defer C.free(unsafe.Pointer(cPeer))
+	}
+	C.gl_darwin_set_edge_fx(C.int(edgeBit), C.float(state.NormPos), C.int(phaseCode), C.bool(state.Direction == "receive"), cPeer)
+}
+
 func (d *Driver) ShowFloatingCard(state platform.FloatingCardState) {
 	title := state.PrimaryName
 	if state.ItemCount > 1 {
@@ -262,6 +273,16 @@ func goDarwinEdgeFilesDropped(edgeBit C.int, normPos C.float, joinedPaths *C.cha
 	}
 }
 
+//export goDarwinLocalEdgeDragFX
+func goDarwinLocalEdgeDragFX(edgeBit C.int, normPos C.float, phaseCode C.int) {
+	cbMu.RLock()
+	fn := globalCB.OnLocalEdgeDragFX
+	cbMu.RUnlock()
+	if fn != nil {
+		fn(bitToEdge(int(edgeBit)), float32(normPos), codeToPhase(int(phaseCode)))
+	}
+}
+
 //export goDarwinCapturedMouseRel
 func goDarwinCapturedMouseRel(dx C.int16_t, dy C.int16_t) {
 	cbMu.RLock()
@@ -387,6 +408,47 @@ func bitToEdge(bit int) identity.Edge {
 		return identity.EdgeBottom
 	default:
 		return ""
+	}
+}
+
+func edgeToBit(e identity.Edge) int {
+	switch e {
+	case identity.EdgeLeft:
+		return C.GL_EDGE_LEFT
+	case identity.EdgeRight:
+		return C.GL_EDGE_RIGHT
+	case identity.EdgeTop:
+		return C.GL_EDGE_TOP
+	case identity.EdgeBottom:
+		return C.GL_EDGE_BOTTOM
+	default:
+		return 0
+	}
+}
+
+func phaseToCode(p string) int {
+	switch p {
+	case "armed":
+		return 1
+	case "hover":
+		return 2
+	case "burst":
+		return 3
+	default:
+		return 0
+	}
+}
+
+func codeToPhase(c int) string {
+	switch c {
+	case 1:
+		return "armed"
+	case 2:
+		return "hover"
+	case 3:
+		return "burst"
+	default:
+		return "idle"
 	}
 }
 

@@ -23,6 +23,7 @@ type Driver struct {
 	InjectedKeys []InjectedKeyEvent
 	LastClip     *clipboard.Content
 	LastCard     *platform.FloatingCardState
+	LastEdgeFX   *platform.EdgeFXState
 	stopCh       chan struct{}
 }
 
@@ -132,6 +133,13 @@ func (d *Driver) SetClipboard(content clipboard.Content) error {
 	return nil
 }
 
+func (d *Driver) SetEdgeFX(state platform.EdgeFXState) {
+	d.mu.Lock()
+	cp := state
+	d.LastEdgeFX = &cp
+	d.mu.Unlock()
+}
+
 func (d *Driver) ShowFloatingCard(state platform.FloatingCardState) {
 	d.mu.Lock()
 	cp := state
@@ -166,6 +174,16 @@ func (d *Driver) Snapshot() (capturing, controlled bool, curX, curY float32, key
 		card = &fc
 	}
 	return d.Capturing, d.Controlled, d.CurX, d.CurY, keys, clip, card
+}
+
+func (d *Driver) EdgeFX() *platform.EdgeFXState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.LastEdgeFX == nil {
+		return nil
+	}
+	cp := *d.LastEdgeFX
+	return &cp
 }
 
 func clamp01(v float32) float32 {

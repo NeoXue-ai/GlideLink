@@ -167,9 +167,9 @@ func (d *Driver) showPortalOnEdge(edge identity.Edge) {
 		return
 	}
 	w, h := d.ScreenSize()
-	thick := int32(52)
-	barH := int32(float32(h) * 0.72)
-	barW := int32(float32(w) * 0.56)
+	thick := int32(76)
+	barH := int32(float32(h) * 0.90)
+	barW := int32(float32(w) * 0.84)
 	var x, y, cw, ch int32
 	switch edge {
 	case identity.EdgeRight:
@@ -183,10 +183,6 @@ func (d *Driver) showPortalOnEdge(edge identity.Edge) {
 	}
 	d.activePortalEdge = edge
 	procSetWindowPos.Call(d.portalHwnd, hwndTopmost, uintptr(x), uintptr(y), uintptr(cw), uintptr(ch), swpNoActivate|swpShowWindow)
-	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(cw+1), uintptr(ch+1), 22, 22)
-	if rgn != 0 {
-		procSetWindowRgn.Call(d.portalHwnd, rgn, 1)
-	}
 	procInvalidateRect.Call(d.portalHwnd, 0, 1)
 }
 
@@ -203,35 +199,15 @@ func createUIFont(height int32, weight int32) uintptr {
 }
 
 func (d *Driver) paintPortal(hwnd uintptr) {
+	// Invisible 1/255 alpha drop catcher (visuals are rendered by click-through d.fxHwnd above!)
 	var ps paintStruct
 	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 	defer procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-
 	var rc rect
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-	brush, _, _ := procCreateSolidBrush.Call(rgb(36, 114, 245))
+	brush, _, _ := procCreateSolidBrush.Call(rgb(0, 0, 0))
 	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), brush)
 	procDeleteObject.Call(brush)
-
-	font := createUIFont(16, 600)
-	var oldFont uintptr
-	if font != 0 {
-		oldFont, _, _ = procSelectObject.Call(hdc, font)
-	}
-	procSetBkMode.Call(hdc, transparentBk)
-	procSetTextColor.Call(hdc, rgb(255, 255, 255))
-	label := "松\n手\n传\n输"
-	if d.activePortalEdge == identity.EdgeTop || d.activePortalEdge == identity.EdgeBottom {
-		label = "拖到此处松手传给对面设备"
-	}
-	txt := syscall.StringToUTF16(label)
-	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&txt[0])), uintptr(len(txt)-1), uintptr(unsafe.Pointer(&rc)), dtCenter|dtVCenter|dtWordBreak)
-	if oldFont != 0 {
-		procSelectObject.Call(hdc, oldFont)
-	}
-	if font != 0 {
-		procDeleteObject.Call(font)
-	}
 }
 
 func (d *Driver) positionAndShowCard(st platform.FloatingCardState) {
@@ -278,21 +254,30 @@ func (d *Driver) paintCard(hwnd uintptr) {
 
 	var rc rect
 	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-	bgBrush, _, _ := procCreateSolidBrush.Call(rgb(24, 27, 34))
+	bgBrush, _, _ := procCreateSolidBrush.Call(rgb(13, 18, 30))
 	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), bgBrush)
 	procDeleteObject.Call(bgBrush)
 
-	// Top accent bar
-	accent := rgb(76, 154, 255)
+	// Luminous aurora top accent bar + subtle border frame
+	accent := rgb(16, 224, 255)
+	accent2 := rgb(118, 92, 255)
 	if st.Status == "completed" {
-		accent = rgb(46, 204, 138)
+		accent = rgb(20, 245, 200)
+		accent2 = rgb(40, 190, 255)
 	} else if st.Status == "failed" {
-		accent = rgb(240, 82, 82)
+		accent = rgb(250, 82, 92)
+		accent2 = rgb(245, 130, 72)
 	}
-	topRc := rect{Left: 0, Top: 0, Right: rc.Right, Bottom: 4}
-	ab, _, _ := procCreateSolidBrush.Call(accent)
-	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&topRc)), ab)
-	procDeleteObject.Call(ab)
+	// Dual-tone aurora top accent bar
+	midX := rc.Right / 2
+	topL := rect{Left: 0, Top: 0, Right: midX, Bottom: 4}
+	topR := rect{Left: midX, Top: 0, Right: rc.Right, Bottom: 4}
+	ab1, _, _ := procCreateSolidBrush.Call(accent)
+	ab2, _, _ := procCreateSolidBrush.Call(accent2)
+	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&topL)), ab1)
+	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&topR)), ab2)
+	procDeleteObject.Call(ab1)
+	procDeleteObject.Call(ab2)
 
 	procSetBkMode.Call(hdc, transparentBk)
 

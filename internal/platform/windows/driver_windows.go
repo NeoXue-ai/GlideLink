@@ -57,6 +57,7 @@ type Driver struct {
 
 	trayHwnd    uintptr
 	captureHwnd uintptr
+	fxHwnd      uintptr
 	portalHwnd  uintptr
 	cardHwnd    uintptr
 	mouseHook   uintptr
@@ -64,6 +65,13 @@ type Driver struct {
 
 	activePortalEdge identity.Edge
 	pendingPortal    atomic.Int32 // 0=none, 1=L, 2=R, 3=T, 4=B
+	localDragFXOn    atomic.Bool
+	lastDropNano     atomic.Int64
+
+	fxMu        sync.Mutex
+	pendingFX   *platform.EdgeFXState
+	fx          edgeFXRenderer
+	lastLocalFX atomic.Int64
 
 	cardMu    sync.RWMutex
 	cardState platform.FloatingCardState
@@ -386,6 +394,16 @@ func (d *Driver) SetClipboard(content clipboard.Content) error {
 	return err
 }
 
+func (d *Driver) SetEdgeFX(state platform.EdgeFXState) {
+	cp := state
+	d.fxMu.Lock()
+	d.pendingFX = &cp
+	d.fxMu.Unlock()
+	if d.trayHwnd != 0 {
+		procPostMessageW.Call(d.trayHwnd, wmAppEdgeFX, 0, 0)
+	}
+}
+
 func (d *Driver) ShowFloatingCard(state platform.FloatingCardState) {
 	d.cardMu.Lock()
 	d.cardState = state
@@ -498,6 +516,25 @@ func (d *Driver) createWindows(hInst uintptr) {
 	)
 	procSetLayeredWindowAttributes.Call(d.captureHwnd, 0, 1, lwaAlpha)
 
+	// 60fps per-pixel-alpha click-through Aurora Wormhole FX window (UpdateLayeredWindow ULW_ALPHA)
+	fxClass := utf16Ptr("GlideLinkFXWnd")
+	wcFX := wndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		LpfnWndProc:   syscall.NewCallback(fxWndProc),
+		HInstance:     hInst,
+		LpszClassName: fxClass,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcFX)))
+	d.fxHwnd, _, _ = procCreateWindowExW.Call(
+		wsExTopmost|wsExToolWin|wsExLayered|wsExTransparent|wsExNoAct,
+		uintptr(unsafe.Pointer(fxClass)),
+		uintptr(unsafe.Pointer(utf16Ptr("GlideLinkFX"))),
+		wsPopup,
+		0, 0, 270, 680, 0, 0, hInst, 0,
+	)
+
+	// Invisible WM_DROPFILES drop catcher (alpha=1/255: invisible to eye, 100% receives Explorer drops;
+	// all aurora glow & capsule visuals are rendered by click-through d.fxHwnd above!)
 	portalClass := utf16Ptr("GlideLinkPortalWnd")
 	wcPortal := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
@@ -511,9 +548,9 @@ func (d *Driver) createWindows(hInst uintptr) {
 		uintptr(unsafe.Pointer(portalClass)),
 		uintptr(unsafe.Pointer(utf16Ptr("GlideLinkDrop"))),
 		wsPopup,
-		0, 0, 60, 280, 0, 0, hInst, 0,
+		0, 0, 76, 400, 0, 0, hInst, 0,
 	)
-	procSetLayeredWindowAttributes.Call(d.portalHwnd, 0, 215, lwaAlpha)
+	procSetLayeredWindowAttributes.Call(d.portalHwnd, 0, 1, lwaAlpha)
 	procDragAcceptFiles.Call(d.portalHwnd, 1)
 
 	cardClass := utf16Ptr("GlideLinkCardWnd")
@@ -568,6 +605,16 @@ func (d *Driver) removeTrayIcon() {
 	nid.Hwnd = d.trayHwnd
 	nid.UID = 1
 	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+}
+
+func fxWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+	d := globalDriver
+	if message == wmTimer && wParam == timerIDEdgeFX && d != nil {
+		d.tickEdgeFXOnUI()
+		return 0
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
+	return r
 }
 
 func captureWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
@@ -657,6 +704,16 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
+	case wmAppEdgeFX:
+		d.fxMu.Lock()
+		st := d.pendingFX
+		d.pendingFX = nil
+		d.fxMu.Unlock()
+		if st != nil {
+			d.applyEdgeFXOnUI(*st)
+		}
+		return 0
+
 	case wmAppUpdatePortal:
 		code := d.pendingPortal.Load()
 		d.showPortalOnEdge(codeToEdge(code))
@@ -685,6 +742,8 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmAppStop:
+		d.fx.destroy()
+		procDestroyWindow.Call(d.fxHwnd)
 		procDestroyWindow.Call(d.captureHwnd)
 		procDestroyWindow.Call(d.portalHwnd)
 		procDestroyWindow.Call(d.cardHwnd)
@@ -718,6 +777,9 @@ func portalWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr
 			}
 		}
 		procDragFinish.Call(hDrop)
+		d.lastDropNano.Store(time.Now().UnixNano())
+		d.localDragFXOn.Store(false)
+		d.pendingPortal.Store(0)
 		edge := d.activePortalEdge
 		d.showPortalOnEdge("")
 		if len(paths) > 0 && edge != "" && d.cb.OnEdgeFilesDropped != nil {
@@ -791,8 +853,22 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 		d.leftDown.Store(true)
 	} else if wParam == wmLButtonUp {
 		d.leftDown.Store(false)
-		if d.pendingPortal.Swap(0) != 0 {
-			procPostMessageW.Call(d.trayHwnd, wmAppUpdatePortal, 0, 0)
+		wasPortal := d.pendingPortal.Load() != 0
+		wasFX := d.localDragFXOn.Swap(false)
+		if wasPortal || wasFX {
+			// Give Explorer WM_DROPFILES a brief 140ms window before clearing catcher/FX (if no drop occurred)
+			go func() {
+				time.Sleep(140 * time.Millisecond)
+				if time.Since(time.Unix(0, d.lastDropNano.Load())) < 300*time.Millisecond {
+					return
+				}
+				if d.pendingPortal.Swap(0) != 0 {
+					procPostMessageW.Call(d.trayHwnd, wmAppUpdatePortal, 0, 0)
+				}
+				if d.cb.OnLocalEdgeDragFX != nil {
+					d.cb.OnLocalEdgeDragFX("", 0.5, "idle")
+				}
+			}()
 		}
 	}
 
@@ -900,23 +976,58 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 		}
 	}
 
-	// Local mode: edge drag portal activation or normal cursor edge transition
+	// Local mode: synchronized dual-screen edge drag FX + drop portal OR normal cursor edge transition
 	if wParam == wmMouseMove {
 		w, h := d.ScreenSize()
 		if d.leftDown.Load() {
 			var near int32
-			margin := int32(14)
-			if d.isEdgeLinked(identity.EdgeLeft) && ms.Pt.X <= margin {
+			var edge identity.Edge
+			var normPos float32 = 0.5
+			var dist int32 = 99999
+			armMargin := int32(150)
+			hoverMargin := int32(76)
+
+			if d.isEdgeLinked(identity.EdgeLeft) && ms.Pt.X <= armMargin {
 				near = 1
-			} else if d.isEdgeLinked(identity.EdgeRight) && ms.Pt.X >= int32(w)-margin {
+				edge = identity.EdgeLeft
+				normPos = clamp01(float32(ms.Pt.Y) / float32(h))
+				dist = ms.Pt.X
+			} else if d.isEdgeLinked(identity.EdgeRight) && ms.Pt.X >= int32(w)-armMargin {
 				near = 2
-			} else if d.isEdgeLinked(identity.EdgeTop) && ms.Pt.Y <= margin {
+				edge = identity.EdgeRight
+				normPos = clamp01(float32(ms.Pt.Y) / float32(h))
+				dist = int32(w) - ms.Pt.X
+			} else if d.isEdgeLinked(identity.EdgeTop) && ms.Pt.Y <= armMargin {
 				near = 3
-			} else if d.isEdgeLinked(identity.EdgeBottom) && ms.Pt.Y >= int32(h)-margin {
+				edge = identity.EdgeTop
+				normPos = clamp01(float32(ms.Pt.X) / float32(w))
+				dist = ms.Pt.Y
+			} else if d.isEdgeLinked(identity.EdgeBottom) && ms.Pt.Y >= int32(h)-armMargin {
 				near = 4
+				edge = identity.EdgeBottom
+				normPos = clamp01(float32(ms.Pt.X) / float32(w))
+				dist = int32(h) - ms.Pt.Y
 			}
+
 			if d.pendingPortal.Swap(near) != near {
 				procPostMessageW.Call(d.trayHwnd, wmAppUpdatePortal, 0, 0)
+			}
+			if edge != "" {
+				d.localDragFXOn.Store(true)
+				phase := "armed"
+				if dist <= hoverMargin {
+					phase = "hover"
+				}
+				if now-d.lastLocalFX.Load() >= int64(28*time.Millisecond) {
+					d.lastLocalFX.Store(now)
+					if d.cb.OnLocalEdgeDragFX != nil {
+						go d.cb.OnLocalEdgeDragFX(edge, normPos, phase)
+					}
+				}
+			} else if d.localDragFXOn.Swap(false) {
+				if d.cb.OnLocalEdgeDragFX != nil {
+					go d.cb.OnLocalEdgeDragFX("", 0.5, "idle")
+				}
 			}
 		} else {
 			if now < d.edgeCooldownUntilNano.Load() || d.edgeHitPending.Load() {

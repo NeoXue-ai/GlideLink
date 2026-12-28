@@ -105,6 +105,13 @@ type Engine struct {
 	hasPendingM bool
 	inputWake   chan struct{}
 	inputEvents chan outboundInput
+
+	// dual-screen edge drag FX sync state (30Hz throttle for continuous cursor tracking, immediate on phase change)
+	fxMu        sync.Mutex
+	lastFXEdge  identity.Edge
+	lastFXPhase string
+	lastFXPeer  string
+	lastFXSent  time.Time
 }
 
 type outboundInput struct {
@@ -206,6 +213,7 @@ func (e *Engine) Start(ctx context.Context, uiURL string) error {
 	if err := e.driver.Start(uiURL, platform.Callbacks{
 		OnEdgeHit:             e.handleLocalEdgeHit,
 		OnEdgeFilesDropped:    e.handleLocalEdgeDrop,
+		OnLocalEdgeDragFX:     e.handleLocalEdgeDragFX,
 		OnCapturedMouseRel:    e.handleCapturedMouseRel,
 		OnCapturedMouseButton: e.handleCapturedMouseButton,
 		OnCapturedMouseWheel:  e.handleCapturedMouseWheel,
@@ -436,6 +444,7 @@ func (e *Engine) SetPaused(paused bool) {
 	e.mu.Unlock()
 	if paused {
 		e.handleEmergencyEscape()
+		e.driver.SetEdgeFX(platform.EdgeFXState{Phase: "idle"})
 	}
 	e.syncDriverLinkedEdges()
 	e.broadcastState()
@@ -730,6 +739,7 @@ func (e *Engine) onPeerDisconnected(deviceID string) {
 		e.driver.SetControlledByRemote(false)
 		e.releaseAllModifiersLocal()
 	}
+	e.driver.SetEdgeFX(platform.EdgeFXState{Phase: "idle"})
 	e.syncDriverLinkedEdges()
 	e.driver.UpdateTrayStatus(len(e.transport.ConnectedSessions()), e.tracker.Recent())
 	e.broadcastState()
@@ -981,6 +991,8 @@ func (e *Engine) handleLocalEdgeDrop(edge identity.Edge, normPos float32, paths 
 	if peerID == "" {
 		return
 	}
+	// Fire synchronized high-energy warp shockwave burst on BOTH screens at drop moment!
+	e.handleLocalEdgeDragFX(edge, normPos, "burst")
 	log.Printf("[edge-drop] %d items dropped on %s edge -> sending to %s", len(paths), edge, peerID[:8])
 	if err := e.SendFilesToPeer(peerID, paths, "drag", edge.Opposite(), normPos); err != nil {
 		log.Printf("[edge-drop] send failed: %v", err)
@@ -988,6 +1000,92 @@ func (e *Engine) handleLocalEdgeDrop(edge identity.Edge, normPos float32, paths 
 	}
 	// Seamlessly glide the cursor over to the receiving screen right after drop!
 	e.handleLocalEdgeHit(edge, normPos)
+}
+
+// handleLocalEdgeDragFX mirrors local file-drag portal glow & cursor height onto the linked peer
+// in real time so BOTH screens ignite and track the drag simultaneously.
+func (e *Engine) handleLocalEdgeDragFX(edge identity.Edge, normPos float32, phase string) {
+	e.mu.RLock()
+	paused := e.paused
+	e.mu.RUnlock()
+	if paused && phase != "idle" {
+		return
+	}
+	settings := e.store.Settings()
+	if !settings.EdgeDragEnabled && phase != "idle" {
+		return
+	}
+
+	e.fxMu.Lock()
+	prevPeer := e.lastFXPeer
+	prevEdge := e.lastFXEdge
+	prevPhase := e.lastFXPhase
+	now := time.Now()
+	if phase == "idle" && prevPhase == "idle" && edge == "" {
+		e.fxMu.Unlock()
+		return
+	}
+	if phase == prevPhase && edge == prevEdge && (phase == "armed" || phase == "hover") && now.Sub(e.lastFXSent) < 30*time.Millisecond {
+		e.fxMu.Unlock()
+		return
+	}
+
+	peerID := ""
+	if edge != "" {
+		peerID = settings.EdgeLinks[edge]
+	}
+
+	// If switching edges or going idle, clear previously illuminated peer cleanly (once)
+	sentClearToPrev := false
+	if prevPeer != "" && prevPeer != peerID && prevPhase != "idle" && prevPhase != "burst" {
+		if oldPS, ok := e.transport.Session(prevPeer); ok {
+			sentClearToPrev = true
+			go oldPS.SendJSON(protocol.MsgEdgeDragFX, protocol.EdgeDragFXPayload{
+				Edge:  string(prevEdge.Opposite()),
+				Phase: "idle",
+			})
+		}
+	}
+
+	e.lastFXEdge = edge
+	e.lastFXPhase = phase
+	e.lastFXSent = now
+	if phase == "idle" {
+		e.lastFXPeer = ""
+	} else {
+		e.lastFXPeer = peerID
+	}
+	e.fxMu.Unlock()
+
+	// Drive local screen FX directly as well so both screens stay 100% synchronized
+	peerName := ""
+	if peerID != "" {
+		if ps, ok := e.transport.Session(peerID); ok {
+			peerName = ps.Name
+			payload := protocol.EdgeDragFXPayload{
+				Edge:    string(edge.Opposite()),
+				NormPos: normPos,
+				Phase:   phase,
+				Peer:    e.store.DeviceName(),
+			}
+			go ps.SendJSON(protocol.MsgEdgeDragFX, payload)
+		}
+	} else if phase == "idle" && prevPeer != "" && !sentClearToPrev {
+		if oldPS, ok := e.transport.Session(prevPeer); ok {
+			go oldPS.SendJSON(protocol.MsgEdgeDragFX, protocol.EdgeDragFXPayload{
+				Edge:  string(prevEdge.Opposite()),
+				Phase: "idle",
+			})
+		}
+	}
+
+	e.driver.SetEdgeFX(platform.EdgeFXState{
+		Edge:      edge,
+		NormPos:   normPos,
+		Phase:     phase,
+		Direction: "send",
+		PeerName:  peerName,
+	})
 }
 
 func (e *Engine) handleCapturedMouseRel(dx, dy int16) {
@@ -1300,6 +1398,23 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 		if err := protocol.DecodeJSON(frame.Payload, &msg); err == nil {
 			e.tracker.Cancel(msg.TransferID)
 		}
+
+	case protocol.MsgEdgeDragFX:
+		var msg protocol.EdgeDragFXPayload
+		if err := protocol.DecodeJSON(frame.Payload, &msg); err != nil {
+			return
+		}
+		peerName := msg.Peer
+		if peerName == "" {
+			peerName = ps.Name
+		}
+		e.driver.SetEdgeFX(platform.EdgeFXState{
+			Edge:      identity.Edge(msg.Edge),
+			NormPos:   msg.NormPos,
+			Phase:     msg.Phase,
+			Direction: "receive",
+			PeerName:  peerName,
+		})
 	}
 }
 

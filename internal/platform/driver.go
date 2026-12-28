@@ -27,12 +27,24 @@ type FloatingCardState struct {
 	CursorNormY float32  `json:"cursorNormY"`
 }
 
+// EdgeFXState drives the synchronized 60fps aurora edge portal & shockwave visuals on both screens.
+type EdgeFXState struct {
+	Edge      identity.Edge // "" or Phase=="idle" fades out FX
+	NormPos   float32       // 0.0 .. 1.0 along the edge (tracks cursor height)
+	Phase     string        // "idle" | "armed" | "hover" | "burst"
+	Direction string        // "send" (outgoing plasma) | "receive" (incoming wormhole)
+	PeerName  string        // displayed in frosted glass badge
+}
+
 // Callbacks connects OS native input/drop/clipboard/tray events back into the Go engine.
 type Callbacks struct {
 	// EdgeHit fires when the local cursor reaches a linked screen edge (normal mouse glide).
 	OnEdgeHit func(edge identity.Edge, normPos float32)
 	// EdgeFilesDropped fires when files/folders are dropped onto the glowing native edge portal.
 	OnEdgeFilesDropped func(edge identity.Edge, normPos float32, paths []string)
+	// LocalEdgeDragFX fires when local file dragging arms, hovers, bursts, or clears a linked edge
+	// so the Engine can mirror the exact visual glow + cursor height onto the connected peer simultaneously!
+	OnLocalEdgeDragFX func(edge identity.Edge, normPos float32, phase string)
 	// CapturedMouseRel fires while in ControllingRemote mode (physical mouse deltas).
 	OnCapturedMouseRel func(dx, dy int16)
 	// CapturedMouseButton fires while in ControllingRemote mode.
@@ -81,6 +93,9 @@ type Driver interface {
 
 	// Native clipboard write (marks change internally so watcher suppresses echo).
 	SetClipboard(content clipboard.Content) error
+
+	// Synchronized aurora edge portal & drop shockwave visuals (works for both send & receive sides).
+	SetEdgeFX(state EdgeFXState)
 
 	// Mini cursor-adjacent floating file pill with progress & native drag-out support.
 	ShowFloatingCard(state FloatingCardState)
