@@ -79,9 +79,10 @@ type Engine struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu         sync.RWMutex
-	paused     bool
+	mu          sync.RWMutex
+	paused      bool
 	subscribers map[chan StateSnapshot]struct{}
+	broadcastCh chan struct{}
 
 	// pending incoming transfer offers (offer arrives on Channel 1, bulk stream arrives on Channel 2)
 	offerMu sync.Mutex
@@ -91,8 +92,14 @@ type Engine struct {
 	pairOutMu sync.Mutex
 	pairOut   *transport.PairClient
 
-	// non-blocking coalescing outbound input pipeline so OS hooks NEVER block on TCP/TLS I/O
+	// track keys actually pressed by remote so we only release held keys on edge exit (no spurious Alt/Win taps!)
+	remoteKeyMu   sync.Mutex
+	remoteHeldKey map[uint16]bool
+
+	// non-blocking coalescing outbound input pipeline so OS hooks NEVER block on TCP/TLS I/O or OS queries
 	inputMu     sync.Mutex
+	scaleX      float64
+	scaleY      float64
 	pendingDX   float64
 	pendingDY   float64
 	hasPendingM bool
@@ -120,14 +127,18 @@ func New(cfg Config) (*Engine, error) {
 	}
 
 	e := &Engine{
-		cfg:         cfg,
-		store:       store,
-		clipGuard:   clipboard.NewGuard(),
-		driver:      cfg.Driver,
-		subscribers: make(map[chan StateSnapshot]struct{}),
-		offers:      make(map[string]protocol.TransferOfferPayload),
-		inputWake:   make(chan struct{}, 1),
-		inputEvents: make(chan outboundInput, 256),
+		cfg:           cfg,
+		store:         store,
+		clipGuard:     clipboard.NewGuard(),
+		driver:        cfg.Driver,
+		subscribers:   make(map[chan StateSnapshot]struct{}),
+		broadcastCh:   make(chan struct{}, 1),
+		offers:        make(map[string]protocol.TransferOfferPayload),
+		remoteHeldKey: make(map[uint16]bool),
+		scaleX:        1.0,
+		scaleY:        1.0,
+		inputWake:     make(chan struct{}, 1),
+		inputEvents:   make(chan outboundInput, 256),
 	}
 
 	e.topo = topology.New(func(snap topology.StateSnapshot) {
@@ -212,6 +223,7 @@ func (e *Engine) Start(ctx context.Context, uiURL string) error {
 	log.Printf("[main] engine ready (device=%q id=%s ctrl=%d data=%d accessibility=%v)",
 		e.store.DeviceName(), e.store.DeviceID()[:8], e.transport.ControlPort(), e.transport.DataPort(),
 		e.driver.CheckPermissions().AccessibilityGranted)
+	go e.broadcastLoop(e.ctx)
 	go e.inputSenderLoop(e.ctx)
 	go e.reconnectLoop(e.ctx)
 	return nil
@@ -265,24 +277,43 @@ func (e *Engine) Unsubscribe(ch chan StateSnapshot) {
 }
 
 func (e *Engine) broadcastState() {
-	snap := e.Snapshot()
-	e.mu.RLock()
-	for ch := range e.subscribers {
+	select {
+	case e.broadcastCh <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) broadcastLoop(ctx context.Context) {
+	for {
 		select {
-		case ch <- snap:
-		default:
-			// Drop oldest if subscriber lags
-			select {
-			case <-ch:
-			default:
+		case <-ctx.Done():
+			return
+		case <-e.broadcastCh:
+			e.mu.RLock()
+			hasSubs := len(e.subscribers) > 0
+			e.mu.RUnlock()
+			if !hasSubs {
+				continue
 			}
-			select {
-			case ch <- snap:
-			default:
+			snap := e.Snapshot()
+			e.mu.RLock()
+			for ch := range e.subscribers {
+				select {
+				case ch <- snap:
+				default:
+					select {
+					case <-ch:
+					default:
+					}
+					select {
+					case ch <- snap:
+					default:
+					}
+				}
 			}
+			e.mu.RUnlock()
 		}
 	}
-	e.mu.RUnlock()
 }
 
 // Snapshot builds a complete UI state view.
@@ -746,12 +777,38 @@ func (e *Engine) handleLocalEdgeHit(edge identity.Edge, normPos float32) {
 		return
 	}
 	log.Printf("[edge] local cursor crossed %s edge (pos=%.2f) -> controlling %s", edge, normPos, ps.Name)
+	e.updateCaptureScale(ps)
 	e.clearPendingInput()
 	e.driver.SetRemoteCapture(true)
 	_ = ps.SendJSON(protocol.MsgEnterScreen, protocol.ScreenTransitionPayload{
 		Edge:    string(edge.Opposite()),
 		NormPos: normPos,
 	})
+}
+
+func (e *Engine) updateCaptureScale(ps *transport.PeerSession) {
+	sx, sy := 1.0, 1.0
+	if ps != nil && ps.ScreenW > 0 && ps.ScreenH > 0 {
+		lw, lh := e.driver.ScreenSize()
+		if lw > 0 && lh > 0 {
+			sx = float64(ps.ScreenW) / float64(lw)
+			sy = float64(ps.ScreenH) / float64(lh)
+			if sx < 0.45 {
+				sx = 0.45
+			} else if sx > 2.5 {
+				sx = 2.5
+			}
+			if sy < 0.45 {
+				sy = 0.45
+			} else if sy > 2.5 {
+				sy = 2.5
+			}
+		}
+	}
+	e.inputMu.Lock()
+	e.scaleX = sx
+	e.scaleY = sy
+	e.inputMu.Unlock()
 }
 
 func (e *Engine) clearPendingInput() {
@@ -801,7 +858,6 @@ func (e *Engine) inputSenderLoop(ctx context.Context) {
 		if dx == 0 && dy == 0 {
 			return
 		}
-		// Clamp coalesced delta to int16 safely
 		for dx != 0 || dy != 0 {
 			sx := dx
 			if sx > 32000 {
@@ -821,14 +877,62 @@ func (e *Engine) inputSenderLoop(ctx context.Context) {
 		}
 	}
 
+	// Hybrid 0ms-start + 125Hz (8ms) coalescing pacer:
+	// - Idle CPU: 0 wakeups/sec (sleeps on e.inputWake)
+	// - First pixel of movement: sent immediately (0ms lag)
+	// - Sustained movement: coalesced at 125Hz so Wi-Fi never floods with 1000 tiny TCP frames/sec
+	// - Clicks/keys/wheels: flush pending move immediately for zero click lag
+	const movePace = 8 * time.Millisecond
+	paceTimer := time.NewTimer(movePace)
+	if !paceTimer.Stop() {
+		select {
+		case <-paceTimer.C:
+		default:
+		}
+	}
+	defer paceTimer.Stop()
+
+	var lastMoveSend time.Time
+	paceArmed := false
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-e.inputWake:
+			elapsed := time.Since(lastMoveSend)
+			if elapsed >= movePace {
+				if paceArmed {
+					if !paceTimer.Stop() {
+						select {
+						case <-paceTimer.C:
+						default:
+						}
+					}
+					paceArmed = false
+				}
+				flushMove()
+				lastMoveSend = time.Now()
+			} else if !paceArmed {
+				paceTimer.Reset(movePace - elapsed)
+				paceArmed = true
+			}
+		case <-paceTimer.C:
+			paceArmed = false
 			flushMove()
+			lastMoveSend = time.Now()
 		case ev := <-e.inputEvents:
+			if paceArmed {
+				if !paceTimer.Stop() {
+					select {
+					case <-paceTimer.C:
+					default:
+					}
+				}
+				paceArmed = false
+			}
 			flushMove()
+			lastMoveSend = time.Now()
 			snap := e.topo.Snapshot()
 			if snap.Mode != topology.ModeControllingRemote {
 				continue
@@ -848,12 +952,19 @@ func (e *Engine) enqueueInput(msgType uint8, payload []byte) {
 }
 
 func (e *Engine) releaseAllModifiersLocal() {
-	for _, k := range []uint16{
-		protocol.HIDLShift, protocol.HIDRShift,
-		protocol.HIDLCtrl, protocol.HIDRCtrl,
-		protocol.HIDLAlt, protocol.HIDRAlt,
-		protocol.HIDLMeta, protocol.HIDRMeta,
-	} {
+	e.remoteKeyMu.Lock()
+	if len(e.remoteHeldKey) == 0 {
+		e.remoteKeyMu.Unlock()
+		return
+	}
+	held := make([]uint16, 0, len(e.remoteHeldKey))
+	for k := range e.remoteHeldKey {
+		held = append(held, k)
+	}
+	e.remoteHeldKey = make(map[uint16]bool)
+	e.remoteKeyMu.Unlock()
+
+	for _, k := range held {
 		e.driver.InjectKey(k, false, 0)
 	}
 }
@@ -883,30 +994,10 @@ func (e *Engine) handleCapturedMouseRel(dx, dy int16) {
 	if dx == 0 && dy == 0 {
 		return
 	}
-	scaleX, scaleY := 1.0, 1.0
-	snap := e.topo.Snapshot()
-	if snap.Mode == topology.ModeControllingRemote {
-		if ps, ok := e.transport.Session(snap.ActivePeer); ok && ps.ScreenW > 0 && ps.ScreenH > 0 {
-			lw, lh := e.driver.ScreenSize()
-			if lw > 0 && lh > 0 {
-				scaleX = float64(ps.ScreenW) / float64(lw)
-				scaleY = float64(ps.ScreenH) / float64(lh)
-				if scaleX < 0.45 {
-					scaleX = 0.45
-				} else if scaleX > 2.5 {
-					scaleX = 2.5
-				}
-				if scaleY < 0.45 {
-					scaleY = 0.45
-				} else if scaleY > 2.5 {
-					scaleY = 2.5
-				}
-			}
-		}
-	}
+	// Ultra-fast hot path inside OS mouse hook: ZERO OS calls, ZERO topo/transport locks!
 	e.inputMu.Lock()
-	e.pendingDX += float64(dx) * scaleX
-	e.pendingDY += float64(dy) * scaleY
+	e.pendingDX += float64(dx) * e.scaleX
+	e.pendingDY += float64(dy) * e.scaleY
 	e.hasPendingM = true
 	e.inputMu.Unlock()
 	select {
@@ -1169,6 +1260,13 @@ func (e *Engine) onFrame(ps *transport.PeerSession, frame protocol.Frame) {
 		}
 		hid, down, mods, err := protocol.DecodeKeyEvent(frame.Payload)
 		if err == nil {
+			e.remoteKeyMu.Lock()
+			if down {
+				e.remoteHeldKey[hid] = true
+			} else {
+				delete(e.remoteHeldKey, hid)
+			}
+			e.remoteKeyMu.Unlock()
 			e.driver.InjectKey(hid, down, mods)
 		}
 

@@ -4,13 +4,30 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <WebKit/WebKit.h>
+#import <dlfcn.h>
 
 static const int64_t GL_MAGIC_TAG = 0x474C4944; // 'GLID'
+
+// Allow background menu-bar app to hide the macOS cursor cleanly (same mechanism used by Synergy/Deskflow)
+typedef int CGSConnectionID;
+typedef CGSConnectionID (*CGSDefaultConnectionFn)(void);
+typedef CGError (*CGSSetConnectionPropertyFn)(CGSConnectionID, CGSConnectionID, CFStringRef, CFTypeRef);
+
+static void enableBackgroundCursorHiding(void) {
+    CGSDefaultConnectionFn defConn = (CGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
+    CGSSetConnectionPropertyFn setProp = (CGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
+    if (defConn && setProp) {
+        CGSConnectionID cid = defConn();
+        setProp(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+    }
+}
 
 static int gLinkedEdges = 0;
 static volatile bool gCapturing = false;
 static volatile bool gControlled = false;
 static volatile bool gLeftMouseDown = false;
+static volatile bool gInjectedLeftDown = false;
+static volatile bool gInjectedRightDown = false;
 static volatile bool gEdgeHitInFlight = false;
 static volatile bool gIsDraggingFiles = false;
 static CGEventFlags gLastFlags = 0;
@@ -20,8 +37,10 @@ static CGEventFlags gLastFlags = 0;
 static volatile double gCaptureIgnoreUntil = 0.0;
 static volatile double gEdgeCooldownUntil = 0.0;
 static volatile double gLastInjectTime = 0.0;
-static volatile double gLastInjectX = -9999.0;
-static volatile double gLastInjectY = -9999.0;
+static volatile double gVirtualX = 0.0;
+static volatile double gVirtualY = 0.0;
+static volatile bool gCursorHidden = false;
+static CGRect gCachedBounds = {{0, 0}, {1920, 1080}};
 static NSInteger gLastDragPBCount = -1;
 
 static CFMachPortRef gEventTap = NULL;
@@ -62,7 +81,11 @@ static CGEventFlags modMaskToCGFlags(uint16_t m) {
 }
 
 static CGRect mainDisplayBounds(void) {
-    return CGDisplayBounds(CGMainDisplayID());
+    CGRect b = CGDisplayBounds(CGMainDisplayID());
+    if (b.size.width > 0 && b.size.height > 0) {
+        gCachedBounds = b;
+    }
+    return gCachedBounds;
 }
 
 static float clamp01f(float v) {
@@ -591,32 +614,16 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
 
     double now = nowSec();
 
-    if (type == kCGEventLeftMouseDown) {
-        gLeftMouseDown = true;
-        gIsDraggingFiles = false;
-        NSPasteboard *dpb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
-        gLastDragPBCount = dpb ? dpb.changeCount : -1;
-    }
-    if (type == kCGEventLeftMouseUp) {
-        gLeftMouseDown = false;
-        gIsDraggingFiles = false;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (gPortalWin && gPortalWin.isVisible) {
-                [gPortalWin orderOut:nil];
-            }
-        });
-    }
-
-    // While controlled by a remote peer: only reclaim on genuine local physical activity,
+    // While controlled by a remote peer: only reclaim on deliberate local physical activity,
     // NEVER on macOS echoes of our own injected mouse warps/moves!
     if (gControlled) {
-        bool recentlyInjected = (now - gLastInjectTime) < 0.22;
+        bool recentlyInjected = (now - gLastInjectTime) < 0.25;
         bool physical = false;
         if (!recentlyInjected) {
             if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged) {
                 int64_t dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
                 int64_t dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
-                if (llabs(dx) + llabs(dy) > 18) physical = true;
+                if (llabs(dx) + llabs(dy) > 35) physical = true;
             } else if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventKeyDown) {
                 physical = true;
             }
@@ -630,7 +637,7 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
         return event;
     }
 
-    // While controlling a remote peer: capture and stream all mouse/key events
+    // While controlling a remote peer: capture and stream all mouse/key events with ZERO IPC overhead
     if (gCapturing) {
         if (type == kCGEventKeyDown) {
             uint16_t kc = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
@@ -663,7 +670,6 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
             return NULL;
         }
         if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged) {
-            // Ignore synthetic delta spikes caused by initial warp-to-center
             if (now < gCaptureIgnoreUntil) {
                 return NULL;
             }
@@ -699,10 +705,28 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
         return event;
     }
 
-    // Local mode: monitor linked edges for (a) real file drag portal or (b) smooth cursor glide
+    // Local mode: track left-drag file portal state and linked edges using cached screen bounds
+    if (type == kCGEventLeftMouseDown) {
+        gLeftMouseDown = true;
+        gIsDraggingFiles = false;
+        if (gLinkedEdges != 0) {
+            NSPasteboard *dpb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+            gLastDragPBCount = dpb ? dpb.changeCount : -1;
+        }
+    }
+    if (type == kCGEventLeftMouseUp) {
+        gLeftMouseDown = false;
+        gIsDraggingFiles = false;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gPortalWin && gPortalWin.isVisible) {
+                [gPortalWin orderOut:nil];
+            }
+        });
+    }
+
     if (gLinkedEdges != 0 && (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged)) {
         CGPoint pt = CGEventGetLocation(event);
-        CGRect scr = mainDisplayBounds();
+        CGRect scr = gCachedBounds;
 
         if (gLeftMouseDown || type == kCGEventLeftMouseDragged) {
             // Detect whether an actual Finder/app file drag started (prevents false popups when dragging windows!)
@@ -871,6 +895,8 @@ void gl_darwin_init(const char *uiURL) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        enableBackgroundCursorHiding();
+        mainDisplayBounds();
         gUIURL = uiURL ? [NSString stringWithUTF8String:uiURL] : @"";
         gStatusCtrl = [[GLStatusController alloc] initWithURL:gUIURL];
         gPortalWin = [[GLEdgePortalWindow alloc] init];
@@ -883,6 +909,7 @@ void gl_darwin_init(const char *uiURL) {
             pollClipboard();
         }];
         gStatusCtrl.permTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            mainDisplayBounds();
             if (gEventTap == NULL) {
                 tryInstallEventTap();
             }
@@ -925,31 +952,40 @@ void gl_darwin_set_linked_edges(int edgeMask) {
 void gl_darwin_set_remote_capture(bool active) {
     gEdgeHitInFlight = false;
     if (active) {
-        gCaptureIgnoreUntil = nowSec() + 0.18;
+        // Freeze & hide local cursor immediately WITHOUT jumping to center!
+        gCaptureIgnoreUntil = nowSec() + 0.015;
         gLastFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+        gLeftMouseDown = false;
+        gCapturing = true;
+        CGAssociateMouseAndMouseCursorPosition(false);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gCapturing && !gCursorHidden) {
+                CGDisplayHideCursor(CGMainDisplayID());
+                gCursorHidden = true;
+            }
+        });
     } else {
-        gEdgeCooldownUntil = nowSec() + 0.32;
+        gEdgeCooldownUntil = nowSec() + 0.30;
         gLastFlags = 0;
+        gCapturing = false;
+        CGAssociateMouseAndMouseCursorPosition(true);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gCursorHidden) {
+                CGDisplayShowCursor(CGMainDisplayID());
+                gCursorHidden = false;
+            }
+        });
     }
-    gCapturing = active;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        CGRect b = mainDisplayBounds();
-        if (active) {
-            CGAssociateMouseAndMouseCursorPosition(false);
-            CGWarpMouseCursorPosition(CGPointMake(b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0));
-            CGDisplayHideCursor(CGMainDisplayID());
-        } else {
-            CGAssociateMouseAndMouseCursorPosition(true);
-            CGDisplayShowCursor(CGMainDisplayID());
-        }
-    });
 }
 
 void gl_darwin_set_controlled_by_remote(bool active) {
     if (active) {
+        mainDisplayBounds();
         gLastInjectTime = nowSec();
     } else {
         gEdgeCooldownUntil = nowSec() + 0.30;
+        gInjectedLeftDown = false;
+        gInjectedRightDown = false;
     }
     gControlled = active;
 }
@@ -958,19 +994,20 @@ void gl_darwin_warp_cursor_norm(float normX, float normY) {
     CGRect b = mainDisplayBounds();
     CGPoint pt = CGPointMake(b.origin.x + clamp01f(normX) * b.size.width, b.origin.y + clamp01f(normY) * b.size.height);
     gLastInjectTime = nowSec();
-    gLastInjectX = pt.x;
-    gLastInjectY = pt.y;
+    gVirtualX = pt.x;
+    gVirtualY = pt.y;
     CGWarpMouseCursorPosition(pt);
+    // Cancel Apple's default 250ms local-event suppression timer after CGWarpMouseCursorPosition!
+    if (!gCapturing) {
+        CGAssociateMouseAndMouseCursorPosition(true);
+    }
 }
 
 int gl_darwin_inject_mouse_rel(int16_t dx, int16_t dy, float *outNormPos) {
-    CGRect b = mainDisplayBounds();
-    CGEventRef curEv = CGEventCreate(NULL);
-    CGPoint pt = CGEventGetLocation(curEv);
-    CFRelease(curEv);
-
-    CGFloat nx = pt.x + (CGFloat)dx;
-    CGFloat ny = pt.y + (CGFloat)dy;
+    CGRect b = gCachedBounds;
+    // Use tracked virtual cursor position (eliminates stale CGEventCreate(NULL) rubber-banding!)
+    CGFloat nx = gVirtualX + (CGFloat)dx;
+    CGFloat ny = gVirtualY + (CGFloat)dy;
 
     int hitEdge = 0;
     float normPos = 0.5f;
@@ -998,12 +1035,22 @@ int gl_darwin_inject_mouse_rel(int16_t dx, int16_t dy, float *outNormPos) {
     if (ny > b.origin.y + b.size.height - 1) ny = b.origin.y + b.size.height - 1;
 
     gLastInjectTime = nowSec();
-    gLastInjectX = nx;
-    gLastInjectY = ny;
+    gVirtualX = nx;
+    gVirtualY = ny;
 
-    CGEventType moveType = gLeftMouseDown ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, moveType, CGPointMake(nx, ny), kCGMouseButtonLeft);
+    CGEventType moveType = kCGEventMouseMoved;
+    CGMouseButton mb = kCGMouseButtonLeft;
+    if (gInjectedLeftDown) {
+        moveType = kCGEventLeftMouseDragged;
+        mb = kCGMouseButtonLeft;
+    } else if (gInjectedRightDown) {
+        moveType = kCGEventRightMouseDragged;
+        mb = kCGMouseButtonRight;
+    }
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, moveType, CGPointMake(nx, ny), mb);
     if (ev) {
+        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, dx);
+        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, dy);
         CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GL_MAGIC_TAG);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
@@ -1014,17 +1061,16 @@ int gl_darwin_inject_mouse_rel(int16_t dx, int16_t dy, float *outNormPos) {
 
 void gl_darwin_inject_mouse_button(uint8_t button, bool down) {
     gLastInjectTime = nowSec();
-    CGEventRef curEv = CGEventCreate(NULL);
-    CGPoint pt = CGEventGetLocation(curEv);
-    CFRelease(curEv);
+    CGPoint pt = CGPointMake(gVirtualX, gVirtualY);
 
     CGEventType et = kCGEventLeftMouseDown;
     CGMouseButton mb = kCGMouseButtonLeft;
     if (button == 1) {
-        gLeftMouseDown = down;
+        gInjectedLeftDown = down;
         et = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
         mb = kCGMouseButtonLeft;
     } else if (button == 2) {
+        gInjectedRightDown = down;
         et = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
         mb = kCGMouseButtonRight;
     } else {

@@ -32,6 +32,7 @@ type Driver struct {
 	linkedEdges map[identity.Edge]bool
 
 	capturing      atomic.Bool
+	capturePending atomic.Bool
 	controlled     atomic.Bool
 	leftDown       atomic.Bool
 	edgeHitPending atomic.Bool
@@ -42,17 +43,24 @@ type Driver struct {
 	lastInjectNano         atomic.Int64
 	ignoreClipUntilNano    atomic.Int64
 
-	clipWriteMu    sync.Mutex
-	pendingClip    *clipboard.Content
+	clipWriteMu sync.Mutex
+	pendingClip *clipboard.Content
 
-	anchorX int32
-	anchorY int32
+	virtualMu sync.Mutex
+	virtualX  int32
+	virtualY  int32
 
-	trayHwnd   uintptr
-	portalHwnd uintptr
-	cardHwnd   uintptr
-	mouseHook  uintptr
-	kbdHook    uintptr
+	anchorX atomic.Int32
+	anchorY atomic.Int32
+	cachedW atomic.Int32
+	cachedH atomic.Int32
+
+	trayHwnd    uintptr
+	captureHwnd uintptr
+	portalHwnd  uintptr
+	cardHwnd    uintptr
+	mouseHook   uintptr
+	kbdHook     uintptr
 
 	activePortalEdge identity.Edge
 	pendingPortal    atomic.Int32 // 0=none, 1=L, 2=R, 3=T, 4=B
@@ -82,6 +90,7 @@ func (d *Driver) RunMainLoop() {
 	defer runtime.UnlockOSThread()
 
 	enablePerMonitorDPI()
+	d.refreshScreenSize()
 	ensureOLEDragVtables()
 	defer procOleUninitialize.Call()
 
@@ -113,19 +122,31 @@ func (d *Driver) RunMainLoop() {
 
 func (d *Driver) Stop() {
 	d.capturing.Store(false)
+	d.capturePending.Store(false)
 	d.controlled.Store(false)
 	if d.trayHwnd != 0 {
 		procPostMessageW.Call(d.trayHwnd, wmAppStop, 0, 0)
 	}
 }
 
-func (d *Driver) ScreenSize() (int, int) {
+func (d *Driver) refreshScreenSize() (int, int) {
 	w, _, _ := procGetSystemMetrics.Call(smCxScreen)
 	h, _, _ := procGetSystemMetrics.Call(smCyScreen)
 	if w == 0 || h == 0 {
-		return 1920, 1080
+		w, h = 1920, 1080
 	}
+	d.cachedW.Store(int32(w))
+	d.cachedH.Store(int32(h))
 	return int(w), int(h)
+}
+
+func (d *Driver) ScreenSize() (int, int) {
+	w := int(d.cachedW.Load())
+	h := int(d.cachedH.Load())
+	if w > 0 && h > 0 {
+		return w, h
+	}
+	return d.refreshScreenSize()
 }
 
 func (d *Driver) SetLinkedEdges(edges map[identity.Edge]bool) {
@@ -148,20 +169,25 @@ func (d *Driver) SetRemoteCapture(active bool) {
 	d.edgeHitPending.Store(false)
 	now := time.Now().UnixNano()
 	if active {
-		d.captureIgnoreUntilNano.Store(now + int64(180*time.Millisecond))
-		w, h := d.ScreenSize()
-		d.anchorX = int32(w / 2)
-		d.anchorY = int32(h / 2)
-		procSetCursorPos.Call(uintptr(d.anchorX), uintptr(d.anchorY))
+		// Swallow local mouse moves immediately while the UI thread places the invisible cursor-hiding window & anchor
+		d.capturePending.Store(true)
+		if d.trayHwnd != 0 {
+			procPostMessageW.Call(d.trayHwnd, wmAppCaptureState, 1, 0)
+		}
 	} else {
-		d.edgeCooldownUntilNano.Store(now + int64(320*time.Millisecond))
+		d.edgeCooldownUntilNano.Store(now + int64(300*time.Millisecond))
+		d.capturing.Store(false)
+		d.capturePending.Store(false)
+		if d.trayHwnd != 0 {
+			procPostMessageW.Call(d.trayHwnd, wmAppCaptureState, 0, 0)
+		}
 	}
-	d.capturing.Store(active)
 }
 
 func (d *Driver) SetControlledByRemote(active bool) {
 	now := time.Now().UnixNano()
 	if active {
+		d.refreshScreenSize()
 		d.lastInjectNano.Store(now)
 	} else {
 		d.edgeCooldownUntilNano.Store(now + int64(300*time.Millisecond))
@@ -170,38 +196,42 @@ func (d *Driver) SetControlledByRemote(active bool) {
 }
 
 func (d *Driver) WarpCursorNormalized(normX, normY float32) {
-	w, h := d.ScreenSize()
+	w, h := d.refreshScreenSize()
 	x := int32(clamp01(normX) * float32(w-1))
 	y := int32(clamp01(normY) * float32(h-1))
+	d.virtualMu.Lock()
+	d.virtualX = x
+	d.virtualY = y
+	d.virtualMu.Unlock()
 	d.lastInjectNano.Store(time.Now().UnixNano())
 	procSetCursorPos.Call(uintptr(x), uintptr(y))
 }
 
 func (d *Driver) InjectMouseMoveRel(dx, dy int16) (identity.Edge, float32) {
-	var pt point
-	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	w, h := d.ScreenSize()
-	nx := pt.X + int32(dx)
-	ny := pt.Y + int32(dy)
+	// Track exact virtual cursor position in memory (eliminates stale GetCursorPos rubber-banding!)
+	d.virtualMu.Lock()
+	nx := d.virtualX + int32(dx)
+	ny := d.virtualY + int32(dy)
 
 	var hit identity.Edge
 	var normPos float32 = 0.5
 	if nx <= 0 && d.isEdgeLinked(identity.EdgeLeft) {
 		hit = identity.EdgeLeft
 		normPos = clamp01(float32(ny) / float32(h))
-		nx = 1
+		nx = 2
 	} else if nx >= int32(w-1) && d.isEdgeLinked(identity.EdgeRight) {
 		hit = identity.EdgeRight
 		normPos = clamp01(float32(ny) / float32(h))
-		nx = int32(w - 2)
+		nx = int32(w - 3)
 	} else if ny <= 0 && d.isEdgeLinked(identity.EdgeTop) {
 		hit = identity.EdgeTop
 		normPos = clamp01(float32(nx) / float32(w))
-		ny = 1
+		ny = 2
 	} else if ny >= int32(h-1) && d.isEdgeLinked(identity.EdgeBottom) {
 		hit = identity.EdgeBottom
 		normPos = clamp01(float32(nx) / float32(w))
-		ny = int32(h - 2)
+		ny = int32(h - 3)
 	}
 
 	if nx < 0 {
@@ -216,6 +246,9 @@ func (d *Driver) InjectMouseMoveRel(dx, dy int16) (identity.Edge, float32) {
 	if ny >= int32(h) {
 		ny = int32(h - 1)
 	}
+	d.virtualX = nx
+	d.virtualY = ny
+	d.virtualMu.Unlock()
 
 	d.lastInjectNano.Store(time.Now().UnixNano())
 	absX := int32((int64(nx) * 65535) / int64(max1(w-1)))
@@ -443,6 +476,28 @@ func (d *Driver) createWindows(hInst uintptr) {
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcTray)))
 	d.trayHwnd, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(trayClass)), uintptr(unsafe.Pointer(utf16Ptr("GlideLink"))), 0, 0, 0, 0, 0, 0, 0, hInst, 0)
 
+	// Invisible topmost cursor-hiding anchor window (alpha=1/255: invisible to eye, 100% hit-testable,
+	// WM_SETCURSOR sets NULL cursor -> hides Windows cursor cleanly without mutating global system cursors!)
+	captureClass := utf16Ptr("GlideLinkCaptureWnd")
+	blackBrush, _, _ := procCreateSolidBrush.Call(0)
+	wcCapture := wndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		LpfnWndProc:   syscall.NewCallback(captureWndProc),
+		HInstance:     hInst,
+		HCursor:       0,
+		HbrBackground: blackBrush,
+		LpszClassName: captureClass,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcCapture)))
+	d.captureHwnd, _, _ = procCreateWindowExW.Call(
+		wsExTopmost|wsExToolWin|wsExLayered|wsExNoAct,
+		uintptr(unsafe.Pointer(captureClass)),
+		uintptr(unsafe.Pointer(utf16Ptr("GlideLinkCapture"))),
+		wsPopup,
+		0, 0, 120, 120, 0, 0, hInst, 0,
+	)
+	procSetLayeredWindowAttributes.Call(d.captureHwnd, 0, 1, lwaAlpha)
+
 	portalClass := utf16Ptr("GlideLinkPortalWnd")
 	wcPortal := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
@@ -515,9 +570,45 @@ func (d *Driver) removeTrayIcon() {
 	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 }
 
+func captureWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+	switch message {
+	case wmNCHitTest:
+		return htClient
+	case wmSetCursor:
+		procSetCursor.Call(0)
+		return 1
+	case wmMouseActivate:
+		return maNoActivate
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
+	return r
+}
+
 func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	d := globalDriver
 	switch message {
+	case wmAppCaptureState:
+		if wParam == 1 {
+			if !d.capturePending.Load() && !d.capturing.Load() {
+				return 0
+			}
+			w, h := d.refreshScreenSize()
+			ax := int32(w / 2)
+			ay := int32(h / 2)
+			d.anchorX.Store(ax)
+			d.anchorY.Store(ay)
+			// Show invisible NULL-cursor topmost window FIRST, then move cursor onto it -> ZERO visible center jump!
+			procSetWindowPos.Call(d.captureHwnd, hwndTopmost, uintptr(ax-60), uintptr(ay-60), 120, 120, swpNoActivate|swpShowWindow)
+			procSetCursorPos.Call(uintptr(ax), uintptr(ay))
+			procPostMessageW.Call(d.captureHwnd, wmSetCursor, d.captureHwnd, htClient)
+			d.captureIgnoreUntilNano.Store(time.Now().UnixNano() + int64(20*time.Millisecond))
+			d.capturing.Store(true)
+			d.capturePending.Store(false)
+		} else {
+			procShowWindow.Call(d.captureHwnd, swHide)
+		}
+		return 0
+
 	case wmAppTray:
 		if lParam == wmLButtonUp {
 			go d.OpenControlPanel()
@@ -594,6 +685,7 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmAppStop:
+		procDestroyWindow.Call(d.captureHwnd)
 		procDestroyWindow.Call(d.portalHwnd)
 		procDestroyWindow.Call(d.cardHwnd)
 		procDestroyWindow.Call(hwnd)
@@ -706,29 +798,48 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 
 	now := time.Now().UnixNano()
 
-	// Physical reclaim if controlled by a remote device (with 220ms grace window after remote injects!)
+	// Physical reclaim if controlled by a remote device (250ms grace window + >35px physical move or real click)
 	if d.controlled.Load() {
-		recentlyInjected := (now - d.lastInjectNano.Load()) < int64(220*time.Millisecond)
-		if !recentlyInjected && (wParam == wmMouseMove || wParam == wmLButtonDown || wParam == wmRButtonDown) {
-			d.controlled.Store(false)
-			if d.cb.OnPhysicalActivity != nil {
-				go d.cb.OnPhysicalActivity()
+		recentlyInjected := (now - d.lastInjectNano.Load()) < int64(250*time.Millisecond)
+		if !recentlyInjected {
+			reclaim := false
+			if wParam == wmLButtonDown || wParam == wmRButtonDown {
+				reclaim = true
+			} else if wParam == wmMouseMove {
+				d.virtualMu.Lock()
+				dist := abs32(ms.Pt.X-d.virtualX) + abs32(ms.Pt.Y-d.virtualY)
+				d.virtualMu.Unlock()
+				if dist > 35 {
+					reclaim = true
+				}
+			}
+			if reclaim {
+				d.controlled.Store(false)
+				if d.cb.OnPhysicalActivity != nil {
+					go d.cb.OnPhysicalActivity()
+				}
 			}
 		}
 		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
 		return r
 	}
 
-	// Remote capture mode: returning 1 keeps Windows cursor anchored at (anchorX, anchorY)
-	// WITHOUT calling SetCursorPos recursively, and OnCapturedMouseRel is non-blocking!
+	// While capture window + anchor are being positioned on the UI thread (<1ms), swallow cleanly
+	if d.capturePending.Load() {
+		return 1
+	}
+
+	// Remote capture mode: cursor is invisibly hidden inside captureHwnd at (anchorX, anchorY).
+	// Returning 1 keeps the cursor pinned invisibly at anchor while preserving native Windows speed
+	// and Precision Touchpad support with unclamped deltas in all 4 directions!
 	if d.capturing.Load() {
 		switch wParam {
 		case wmMouseMove:
 			if now < d.captureIgnoreUntilNano.Load() {
 				return 1
 			}
-			dx := int16(ms.Pt.X - d.anchorX)
-			dy := int16(ms.Pt.Y - d.anchorY)
+			dx := int16(ms.Pt.X - d.anchorX.Load())
+			dy := int16(ms.Pt.Y - d.anchorY.Load())
 			if dx != 0 || dy != 0 {
 				if d.cb.OnCapturedMouseRel != nil {
 					d.cb.OnCapturedMouseRel(dx, dy)
@@ -863,7 +974,7 @@ func lowLevelKeyboardProc(nCode int32, wParam, lParam uintptr) uintptr {
 		return r
 	}
 
-	if d.capturing.Load() {
+	if d.capturePending.Load() || d.capturing.Load() {
 		mods := currentWinModMask()
 		// Emergency escape: Ctrl + Alt + Shift + Esc (0x1B)
 		if down && kb.VkCode == 0x1B && (mods&(protocol.ModCtrl|protocol.ModAlt|protocol.ModShift)) == (protocol.ModCtrl|protocol.ModAlt|protocol.ModShift) {
@@ -916,6 +1027,13 @@ func codeToEdge(code int32) identity.Edge {
 	default:
 		return ""
 	}
+}
+
+func abs32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func max1(v int) int {

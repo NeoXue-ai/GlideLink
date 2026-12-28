@@ -49,5 +49,5 @@ GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H wi
 (cd "$DIST_DIR" && shasum -a 256 GlideLink-macOS-*.dmg GlideLink-Windows-*.exe > SHA256SUMS.txt)
 
 echo ""
-echo "✅ 全平台构建完成！产物位于 $DIST_DIR："
+echo "✅ 全平台构建完成！产物位于 ${DIST_DIR}："
 ls -lh "$DIST_DIR"

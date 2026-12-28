@@ -17,6 +17,9 @@ const (
 	wmPaint            = 0x000F
 	wmClose            = 0x0010
 	wmQuit             = 0x0012
+	wmSetCursor        = 0x0020
+	wmMouseActivate    = 0x0021
+	wmNCHitTest        = 0x0084
 	wmCommand          = 0x0111
 	wmTimer            = 0x0113
 	wmMouseMove        = 0x0200
@@ -44,6 +47,10 @@ const (
 	wmAppUpdateTray    = 0x8006
 	wmAppStop          = 0x8007
 	wmAppSetClipboard  = 0x8008
+	wmAppCaptureState  = 0x8009
+
+	htClient     = 1
+	maNoActivate = 3
 
 	wsPopup     = 0x80000000
 	wsVisible   = 0x10000000
@@ -168,6 +175,7 @@ var (
 	procSetClipboardData              = user32.NewProc("SetClipboardData")
 	procIsClipboardFormatAvailable    = user32.NewProc("IsClipboardFormatAvailable")
 	procMapVirtualKeyW                = user32.NewProc("MapVirtualKeyW")
+	procSetCursor                     = user32.NewProc("SetCursor")
 
 	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 	procGlobalAlloc      = kernel32.NewProc("GlobalAlloc")
