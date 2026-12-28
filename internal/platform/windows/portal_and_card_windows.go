@@ -168,8 +168,8 @@ func (d *Driver) showPortalOnEdge(edge identity.Edge) {
 	}
 	w, h := d.ScreenSize()
 	thick := int32(76)
-	barH := int32(float32(h) * 0.90)
-	barW := int32(float32(w) * 0.84)
+	barH := int32(float32(h) * 0.96)
+	barW := int32(float32(w) * 0.96)
 	var x, y, cw, ch int32
 	switch edge {
 	case identity.EdgeRight:

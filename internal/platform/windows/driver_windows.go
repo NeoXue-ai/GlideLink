@@ -76,10 +76,11 @@ type Driver struct {
 	localDragFXOn    atomic.Bool
 	lastDropNano     atomic.Int64
 
-	fxMu        sync.Mutex
-	pendingFX   *platform.EdgeFXState
-	fx          edgeFXRenderer
-	lastLocalFX atomic.Int64
+	fxMu             sync.Mutex
+	pendingFX        *platform.EdgeFXState
+	fx               edgeFXRenderer
+	lastLocalFX      atomic.Int64
+	lastLocalFXPhase atomic.Int32
 
 	cardMu    sync.RWMutex
 	cardState platform.FloatingCardState
@@ -826,6 +827,7 @@ func portalWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr
 		procDragFinish.Call(hDrop)
 		d.lastDropNano.Store(time.Now().UnixNano())
 		d.localDragFXOn.Store(false)
+		d.lastLocalFXPhase.Store(0)
 		d.pendingPortal.Store(0)
 		edge := d.activePortalEdge
 		d.showPortalOnEdge("")
@@ -900,6 +902,7 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 		d.leftDown.Store(true)
 	} else if wParam == wmLButtonUp {
 		d.leftDown.Store(false)
+		d.lastLocalFXPhase.Store(0)
 		wasPortal := d.pendingPortal.Load() != 0
 		wasFX := d.localDragFXOn.Swap(false)
 		if wasPortal || wasFX {
@@ -1056,7 +1059,7 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 			var edge identity.Edge
 			var normPos float32 = 0.5
 			var dist int32 = 99999
-			armMargin := int32(150)
+			armMargin := int32(220)
 			hoverMargin := int32(76)
 
 			if d.isEdgeLinked(identity.EdgeLeft) && ms.Pt.X <= armMargin {
@@ -1086,17 +1089,22 @@ func lowLevelMouseProc(nCode int32, wParam, lParam uintptr) uintptr {
 			}
 			if edge != "" {
 				d.localDragFXOn.Store(true)
+				// Match portalHwnd's exact 96% x 76px hitbox pixel-for-pixel -> locked glow = 100% drop guaranteed!
 				phase := "armed"
-				if dist <= hoverMargin {
+				phaseCode := int32(1)
+				if dist <= hoverMargin && normPos >= 0.02 && normPos <= 0.98 {
 					phase = "hover"
+					phaseCode = 2
 				}
-				if now-d.lastLocalFX.Load() >= int64(28*time.Millisecond) {
+				phaseChanged := d.lastLocalFXPhase.Swap(phaseCode) != phaseCode
+				if phaseChanged || now-d.lastLocalFX.Load() >= int64(28*time.Millisecond) {
 					d.lastLocalFX.Store(now)
 					if d.cb.OnLocalEdgeDragFX != nil {
 						go d.cb.OnLocalEdgeDragFX(edge, normPos, phase)
 					}
 				}
 			} else if d.localDragFXOn.Swap(false) {
+				d.lastLocalFXPhase.Store(0)
 				if d.cb.OnLocalEdgeDragFX != nil {
 					go d.cb.OnLocalEdgeDragFX("", 0.5, "idle")
 				}

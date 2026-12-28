@@ -162,6 +162,7 @@ static GLFloatingCardPanel *gCardPanel = nil;
 static volatile double gLastFXCallbackTime = 0.0;
 static volatile int gLastFXCallbackPhase = 0;
 static volatile int gLastFXCallbackEdge = 0;
+static volatile bool gPortalHovering = false;
 
 static uint16_t cgFlagsToModMask(CGEventFlags flags) {
     uint16_t m = 0;
@@ -196,7 +197,11 @@ static float clamp01f(float v) {
 }
 
 // ============================================================================
-// 60fps Aurora Wormhole Edge FX Overlay (Click-Through, Synced Across Both Screens!)
+// 60fps Liquid-Optics Magnetic Seam FX Overlay (Click-Through, Synced Across Both Screens!)
+// State 1 (armed): quiet, razor-thin Glacier Ice-Blue optical bezel hairline (guiding)
+// State 2 (hover): Dynamic-Island-style smoked liquid-glass arch blooms out of bezel +
+//                  shifts to luminous Cyan-Emerald + pure-white minimalist directional arrow + haptic lock
+// State 3 (burst): arch absorbs into bezel + dual crisp optical ripple rings across both screens
 // ============================================================================
 
 static inline NSPoint glEdgeToViewPt(int edgeBit, CGFloat W, CGFloat H, CGFloat d, CGFloat s) {
@@ -204,6 +209,30 @@ static inline NSPoint glEdgeToViewPt(int edgeBit, CGFloat W, CGFloat H, CGFloat 
     if (edgeBit == GL_EDGE_LEFT)   return NSMakePoint(d, s);
     if (edgeBit == GL_EDGE_TOP)    return NSMakePoint(s, d);
     return NSMakePoint(s, H - d);
+}
+
+static CGMutablePathRef glCreateLiquidArchPath(int edgeBit, CGFloat W, CGFloat H, CGFloat sc, CGFloat halfW, CGFloat depth, BOOL closeToEdge) {
+    CGMutablePathRef path = CGPathCreateMutable();
+    const int steps = 48;
+    NSPoint pStart = glEdgeToViewPt(edgeBit, W, H, 0.0, sc - halfW);
+    CGPathMoveToPoint(path, NULL, pStart.x, pStart.y);
+    for (int i = 1; i <= steps; i++) {
+        CGFloat u = -1.0 + 2.0 * ((CGFloat)i / (CGFloat)steps); // -1 .. +1
+        CGFloat s = sc + u * halfW;
+        // C-infinity smooth raised-cosine bell (melts seamlessly into the bezel with zero corners)
+        CGFloat bell = 0.5 * (1.0 + cos(u * M_PI));
+        CGFloat d = depth * pow(bell, 1.35);
+        NSPoint pt = glEdgeToViewPt(edgeBit, W, H, d, s);
+        CGPathAddLineToPoint(path, NULL, pt.x, pt.y);
+    }
+    if (closeToEdge) {
+        NSPoint pBack = glEdgeToViewPt(edgeBit, W, H, -4.0, sc + halfW);
+        NSPoint pBack0 = glEdgeToViewPt(edgeBit, W, H, -4.0, sc - halfW);
+        CGPathAddLineToPoint(path, NULL, pBack.x, pBack.y);
+        CGPathAddLineToPoint(path, NULL, pBack0.x, pBack0.y);
+        CGPathCloseSubpath(path);
+    }
+    return path;
 }
 
 @interface GLEdgeFXView : NSView
@@ -244,169 +273,200 @@ static inline NSPoint glEdgeToViewPt(int edgeBit, CGFloat W, CGFloat H, CGFloat 
     BOOL vertical = (self.edgeBit == GL_EDGE_LEFT || self.edgeBit == GL_EDGE_RIGHT);
     CGFloat edgeLen = vertical ? H : W;
     CGFloat sc = clamp01f(self.smoothNormPos) * edgeLen;
+    if (edgeLen > 140.0) {
+        if (sc < 68.0) sc = 68.0;
+        if (sc > edgeLen - 68.0) sc = edgeLen - 68.0;
+    }
 
     CGFloat a = self.alphaMix;
     CGFloat hov = self.hoverMix;
     CGFloat burstFlash = 0.0;
+    CGFloat archRetract = 1.0;
     if (self.burstActive) {
-        CGFloat inv = 1.0 - clamp01f(self.burstT);
+        CGFloat bt = clamp01f(self.burstT);
+        CGFloat inv = 1.0 - bt;
         burstFlash = inv * inv;
+        archRetract = MAX(0.0, 1.0 - MIN(1.0, bt * 2.8));
+        archRetract = archRetract * archRetract;
         if (a < inv) a = inv;
     }
+    CGFloat archVis = hov * archRetract;
 
-    // Palette: Send = Electric Cyan -> Cobalt -> Luminous Violet; Receive = Mint Aqua -> Neon Emerald -> Sky
-    CGFloat c1r, c1g, c1b, c2r, c2g, c2b, c3r, c3g, c3b;
-    if (self.isReceive) {
-        c1r = 0.08; c1g = 0.98; c1b = 0.84; // bright aqua-mint
-        c2r = 0.06; c2g = 0.84; c2b = 0.58; // neon emerald
-        c3r = 0.22; c3g = 0.70; c3b = 1.00; // sky cyan
-    } else {
-        c1r = 0.06; c1g = 0.88; c1b = 1.00; // electric cyan
-        c2r = 0.28; c2g = 0.48; c2b = 1.00; // cobalt blue
-        c3r = 0.62; c3g = 0.26; c3b = 1.00; // luminous violet
-    }
+    // Color interpolation:
+    // Armed (hov=0): cool, restrained Glacier Ice-Blue (#72c8ff)
+    // Hover (hov=1): unmistakable Apple AirDrop luminous Aqua-Emerald (Send: #22e4be, Receive: #2ef0a6)
+    CGFloat armedR = 0.44, armedG = 0.78, armedB = 1.00;
+    CGFloat lockR  = self.isReceive ? 0.18 : 0.13;
+    CGFloat lockG  = self.isReceive ? 0.94 : 0.90;
+    CGFloat lockB  = self.isReceive ? 0.66 : 0.78;
+    CGFloat accentR = armedR + (lockR - armedR) * hov;
+    CGFloat accentG = armedG + (lockG - armedG) * hov;
+    CGFloat accentB = armedB + (lockB - armedB) * hov;
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGFloat breath = 0.88 + 0.12 * sin(self.animT * 3.8);
+    CGFloat breath = 0.92 + 0.08 * sin(self.animT * 3.0);
+    NSPoint corePt = glEdgeToViewPt(self.edgeBit, W, H, 0.0, sc);
 
-    // 1. Wide feathered Aurora Edge Wash (subtle full-edge glow that swells around cursor)
-    CGFloat washDepth = (54.0 + 46.0 * hov + 48.0 * burstFlash) * breath;
+    // 1. Whisper-Clean Optical Bezel Rim Halo (tight, architectural, zero muddy fog)
     {
+        CGFloat rOuter = (62.0 + 36.0 * hov + 48.0 * burstFlash) * breath;
+        CGFloat haloAlpha = (0.20 + 0.24 * hov + 0.30 * burstFlash) * a;
         CGFloat comps[] = {
-            c1r, c1g, c1b, 0.34 * a + 0.24 * hov * a + 0.32 * burstFlash,
-            c2r, c2g, c2b, 0.16 * a + 0.14 * hov * a + 0.18 * burstFlash,
-            c3r, c3g, c3b, 0.05 * a + 0.06 * hov * a,
-            c3r, c3g, c3b, 0.0
+            accentR, accentG, accentB, haloAlpha,
+            accentR, accentG, accentB, haloAlpha * 0.34,
+            accentR, accentG, accentB, 0.0
         };
-        CGFloat locs[] = {0.0, 0.28, 0.68, 1.0};
-        CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, 4);
-        NSPoint p0 = glEdgeToViewPt(self.edgeBit, W, H, 0, sc);
-        NSPoint p1 = glEdgeToViewPt(self.edgeBit, W, H, washDepth, sc);
-        CGContextSaveGState(ctx);
-        CGContextDrawLinearGradient(ctx, grad, p0, p1, 0);
-        CGContextRestoreGState(ctx);
-        CGGradientRelease(grad);
-    }
-
-    // 2. Magnetic Cursor-Tracking Plasma Core (elliptical radial nebula centered on bezel seam)
-    NSPoint corePt = glEdgeToViewPt(self.edgeBit, W, H, 0, sc);
-    {
-        CGFloat rOuter = (115.0 + 70.0 * hov + 65.0 * burstFlash) * breath;
-        CGFloat comps[] = {
-            1.0, 1.0, 1.0, (0.58 + 0.32 * hov + 0.40 * burstFlash) * a,
-            c1r, c1g, c1b, (0.55 + 0.28 * hov + 0.25 * burstFlash) * a,
-            c2r, c2g, c2b, (0.28 + 0.18 * hov) * a,
-            c3r, c3g, c3b, (0.09 + 0.08 * hov) * a,
-            c3r, c3g, c3b, 0.0
-        };
-        CGFloat locs[] = {0.0, 0.16, 0.44, 0.74, 1.0};
-        CGGradientRef rgrad = CGGradientCreateWithColorComponents(cs, comps, locs, 5);
+        CGFloat locs[] = {0.0, 0.46, 1.0};
+        CGGradientRef rgrad = CGGradientCreateWithColorComponents(cs, comps, locs, 3);
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx, corePt.x, corePt.y);
         if (vertical) {
-            CGContextScaleCTM(ctx, 0.72, 1.55);
+            CGContextScaleCTM(ctx, 0.42 + 0.22 * hov, 1.85);
         } else {
-            CGContextScaleCTM(ctx, 1.55, 0.72);
+            CGContextScaleCTM(ctx, 1.85, 0.42 + 0.22 * hov);
         }
         CGContextDrawRadialGradient(ctx, rgrad, CGPointZero, 0, CGPointZero, rOuter, 0);
         CGContextRestoreGState(ctx);
         CGGradientRelease(rgrad);
     }
 
-    // 3. Razor-Sharp Luminous Bezel Filament Rift (hugs d=0..4pt with soft neon bloom)
+    // 2. Razor-Sharp Tapered Luminous Bezel Hairline (subtle guide in armed; widens & brightens on lock/burst)
     {
-        CGFloat halfSpan = 105.0 + 95.0 * hov + 85.0 * burstFlash;
+        CGFloat halfSpan = (82.0 + 46.0 * hov + 90.0 * burstFlash) * breath;
+        CGFloat thickness = 2.4 + 1.4 * hov + 2.2 * burstFlash;
+        CGFloat lineA = (0.68 + 0.30 * hov + 0.25 * burstFlash) * a;
+        if (lineA > 1.0) lineA = 1.0;
+
+        CGFloat comps[] = {
+            accentR, accentG, accentB, 0.0,
+            accentR, accentG, accentB, lineA * 0.72,
+            0.94,    0.99,    1.00,    lineA,
+            accentR, accentG, accentB, lineA * 0.72,
+            accentR, accentG, accentB, 0.0
+        };
+        CGFloat locs[] = {0.0, 0.22, 0.5, 0.78, 1.0};
+        CGGradientRef lgrad = CGGradientCreateWithColorComponents(cs, comps, locs, 5);
+
         CGContextSaveGState(ctx);
-        CGColorRef glowCol = CGColorCreateSRGB(c1r, c1g, c1b, (0.85 + 0.15 * hov) * a);
-        CGContextSetShadowWithColor(ctx, CGSizeZero, 14.0 + 10.0 * hov, glowCol);
+        CGColorRef glowCol = CGColorCreateSRGB(accentR, accentG, accentB, lineA * 0.85);
+        CGContextSetShadowWithColor(ctx, CGSizeZero, 8.0 + 6.0 * hov, glowCol);
         CGColorRelease(glowCol);
 
-        NSPoint fStart = glEdgeToViewPt(self.edgeBit, W, H, 2.0, sc - halfSpan);
-        NSPoint fEnd   = glEdgeToViewPt(self.edgeBit, W, H, 2.0, sc + halfSpan);
-        CGContextSetLineWidth(ctx, 3.2 + 2.0 * hov + 2.5 * burstFlash);
-        CGContextSetLineCap(ctx, kCGLineCapRound);
-        CGContextSetRGBStrokeColor(ctx, 0.92, 0.99, 1.0, (0.78 + 0.22 * hov) * a);
-        CGContextMoveToPoint(ctx, fStart.x, fStart.y);
-        CGContextAddLineToPoint(ctx, fEnd.x, fEnd.y);
-        CGContextStrokePath(ctx);
+        CGRect barRect;
+        if (self.edgeBit == GL_EDGE_RIGHT) {
+            barRect = CGRectMake(W - thickness, sc - halfSpan, thickness, halfSpan * 2.0);
+        } else if (self.edgeBit == GL_EDGE_LEFT) {
+            barRect = CGRectMake(0.0, sc - halfSpan, thickness, halfSpan * 2.0);
+        } else if (self.edgeBit == GL_EDGE_TOP) {
+            barRect = CGRectMake(sc - halfSpan, 0.0, halfSpan * 2.0, thickness);
+        } else {
+            barRect = CGRectMake(sc - halfSpan, H - thickness, halfSpan * 2.0, thickness);
+        }
+        CGPathRef pill = CGPathCreateWithRoundedRect(barRect, thickness * 0.5, thickness * 0.5, NULL);
+        CGContextAddPath(ctx, pill);
+        CGContextClip(ctx);
+        NSPoint g0 = glEdgeToViewPt(self.edgeBit, W, H, thickness * 0.5, sc - halfSpan);
+        NSPoint g1 = glEdgeToViewPt(self.edgeBit, W, H, thickness * 0.5, sc + halfSpan);
+        CGContextDrawLinearGradient(ctx, lgrad, g0, g1, 0);
+        CGPathRelease(pill);
         CGContextRestoreGState(ctx);
+        CGGradientRelease(lgrad);
     }
 
-    // 4. Animated Directional Energy Wave Chevrons (flow OUT into seam on Send, IN from seam on Receive)
-    {
-        int waveCount = 4;
-        CGFloat speed = 0.85 + 0.75 * hov;
-        for (int i = 0; i < waveCount; i++) {
-            double u = fmod(self.animT * speed + (double)i / (double)waveCount, 1.0);
-            CGFloat dWave = self.isReceive ? (6.0 + u * (84.0 + 26.0 * hov)) : ((84.0 + 26.0 * hov) * (1.0 - u) + 6.0);
-            CGFloat env = sin(u * M_PI);
-            CGFloat waveAlpha = env * env * (0.28 + 0.45 * hov) * a;
-            if (waveAlpha < 0.01) continue;
+    // 3. Magnetic Smoked Liquid-Glass Arch (ONLY blooms when locked in real drop zone -> unmistakable Ready-to-Drop!)
+    if (archVis > 0.015) {
+        CGFloat halfW = 84.0 + 10.0 * archVis;
+        CGFloat archD = 52.0 * archVis;
 
-            CGFloat span = (38.0 + 34.0 * hov) * (0.65 + 0.45 * (1.0 - u));
-            CGFloat tipOff = self.isReceive ? 11.0 : -11.0;
+        // 3a. Frosted obsidian dark-glass fill (high contrast on both light and dark wallpapers)
+        CGMutablePathRef fillPath = glCreateLiquidArchPath(self.edgeBit, W, H, sc, halfW, archD, YES);
+        CGContextSaveGState(ctx);
+        CGColorRef shadowCol = CGColorCreateSRGB(accentR, accentG, accentB, 0.32 * archVis * a);
+        CGContextSetShadowWithColor(ctx, CGSizeZero, 16.0 * archVis, shadowCol);
+        CGColorRelease(shadowCol);
+        CGContextAddPath(ctx, fillPath);
+        CGContextClip(ctx);
 
-            NSPoint pTop = glEdgeToViewPt(self.edgeBit, W, H, dWave, sc - span);
-            NSPoint pMid = glEdgeToViewPt(self.edgeBit, W, H, dWave + tipOff, sc);
-            NSPoint pBot = glEdgeToViewPt(self.edgeBit, W, H, dWave, sc + span);
+        CGFloat gComps[] = {
+            0.03, 0.07, 0.12, 0.86 * archVis * a,
+            0.05, 0.12, 0.18, 0.78 * archVis * a,
+            accentR * 0.28, accentG * 0.38, accentB * 0.40, 0.64 * archVis * a
+        };
+        CGFloat gLocs[] = {0.0, 0.62, 1.0};
+        CGGradientRef glassGrad = CGGradientCreateWithColorComponents(cs, gComps, gLocs, 3);
+        NSPoint gp0 = glEdgeToViewPt(self.edgeBit, W, H, 0.0, sc);
+        NSPoint gp1 = glEdgeToViewPt(self.edgeBit, W, H, archD, sc);
+        CGContextDrawLinearGradient(ctx, glassGrad, gp0, gp1, 0);
+        CGGradientRelease(glassGrad);
+        CGContextRestoreGState(ctx);
+        CGPathRelease(fillPath);
+
+        // 3b. Razor-crisp luminous specular meniscus rim along the curved arch
+        CGMutablePathRef rimPath = glCreateLiquidArchPath(self.edgeBit, W, H, sc, halfW, archD, NO);
+        CGContextSaveGState(ctx);
+        CGColorRef rimGlow = CGColorCreateSRGB(accentR, accentG, accentB, 0.85 * archVis * a);
+        CGContextSetShadowWithColor(ctx, CGSizeZero, 9.0, rimGlow);
+        CGColorRelease(rimGlow);
+        CGContextAddPath(ctx, rimPath);
+        CGContextSetLineWidth(ctx, 1.65);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextSetRGBStrokeColor(ctx, 0.72 + 0.28 * accentR, 0.88 + 0.12 * accentG, 0.92 + 0.08 * accentB, 0.92 * archVis * a);
+        CGContextStrokePath(ctx);
+        CGContextRestoreGState(ctx);
+        CGPathRelease(rimPath);
+
+        // 3c. Minimalist SF-style pure-white vector arrow inside the liquid arch (ZERO text, 100% clear affordance!)
+        CGFloat iconVis = clamp01f((float)((archVis - 0.18) / 0.82));
+        if (iconVis > 0.01) {
+            // Subtle breathing glide toward the bezel on Send (or away from bezel on Receive)
+            CGFloat pulse = sin(self.animT * 4.4) * 2.6;
+            CGFloat dCenter = archD * 0.45 + (self.isReceive ? pulse : -pulse);
+            CGFloat dirSign = self.isReceive ? 1.0 : -1.0; // -1 points INTO bezel (d -> 0), +1 points OUT of bezel
+            CGFloat stemHalf = 6.2 * (0.75 + 0.25 * iconVis);
+            CGFloat headSpan = 5.4 * (0.75 + 0.25 * iconVis);
+
+            NSPoint pTail = glEdgeToViewPt(self.edgeBit, W, H, dCenter - dirSign * stemHalf, sc);
+            NSPoint pTip  = glEdgeToViewPt(self.edgeBit, W, H, dCenter + dirSign * stemHalf, sc);
+            NSPoint pWing1 = glEdgeToViewPt(self.edgeBit, W, H, dCenter + dirSign * (stemHalf - headSpan), sc - headSpan);
+            NSPoint pWing2 = glEdgeToViewPt(self.edgeBit, W, H, dCenter + dirSign * (stemHalf - headSpan), sc + headSpan);
 
             CGContextSaveGState(ctx);
-            CGContextSetLineWidth(ctx, 1.8 + 1.1 * hov);
+            CGColorRef iconGlow = CGColorCreateSRGB(accentR, accentG, accentB, 0.65 * iconVis * a);
+            CGContextSetShadowWithColor(ctx, CGSizeZero, 6.0, iconGlow);
+            CGColorRelease(iconGlow);
+            CGContextSetLineWidth(ctx, 2.25);
             CGContextSetLineCap(ctx, kCGLineCapRound);
             CGContextSetLineJoin(ctx, kCGLineJoinRound);
-            CGContextSetRGBStrokeColor(ctx, 0.82, 0.97, 1.0, waveAlpha);
-            CGContextMoveToPoint(ctx, pTop.x, pTop.y);
-            CGContextAddQuadCurveToPoint(ctx, pMid.x, pMid.y, pBot.x, pBot.y);
+            CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.96 * iconVis * a);
+            // Stem
+            CGContextMoveToPoint(ctx, pTail.x, pTail.y);
+            CGContextAddLineToPoint(ctx, pTip.x, pTip.y);
+            // Arrowhead
+            CGContextMoveToPoint(ctx, pWing1.x, pWing1.y);
+            CGContextAddLineToPoint(ctx, pTip.x, pTip.y);
+            CGContextAddLineToPoint(ctx, pWing2.x, pWing2.y);
             CGContextStrokePath(ctx);
             CGContextRestoreGState(ctx);
         }
     }
 
-    // 5. Luminescent Energy Sparks / Particles drifting across the portal field
-    {
-        int count = 20;
-        for (int i = 0; i < count; i++) {
-            double seed = (double)(i * 37 + 13);
-            double rate = 0.55 + 0.55 * fmod(seed * 0.137, 1.0) + 0.45 * hov;
-            double u = fmod(self.animT * rate + fmod(seed * 0.293, 1.0), 1.0);
-            CGFloat maxD = 88.0 + 48.0 * hov;
-            CGFloat dPart = self.isReceive ? (4.0 + u * maxD) : (maxD * (1.0 - u) + 4.0);
-            CGFloat sSpread = (fmod(seed * 0.618, 1.0) - 0.5) * (190.0 + 90.0 * hov);
-            // Pull particles gently toward core on send / fan out on receive
-            CGFloat funnel = self.isReceive ? (0.35 + 0.85 * u) : (0.35 + 0.85 * (1.0 - u));
-            CGFloat sPart = sc + sSpread * funnel + sin(self.animT * 3.0 + seed) * 6.0;
-            CGFloat env = sin(u * M_PI);
-            CGFloat pAlpha = env * (0.42 + 0.48 * hov) * a;
-            CGFloat rad = 1.6 + 1.8 * fmod(seed * 0.41, 1.0) + 0.8 * hov;
-
-            NSPoint pt = glEdgeToViewPt(self.edgeBit, W, H, dPart, sPart);
-            CGContextSaveGState(ctx);
-            // Soft outer halo
-            CGContextSetRGBFillColor(ctx, c1r, c1g, c1b, pAlpha * 0.35);
-            CGContextFillEllipseInRect(ctx, CGRectMake(pt.x - rad * 2.4, pt.y - rad * 2.4, rad * 4.8, rad * 4.8));
-            // Bright star core
-            CGContextSetRGBFillColor(ctx, 0.96, 0.99, 1.0, pAlpha);
-            CGContextFillEllipseInRect(ctx, CGRectMake(pt.x - rad, pt.y - rad, rad * 2.0, rad * 2.0));
-            CGContextRestoreGState(ctx);
-        }
-    }
-
-    // 6. Synchronized Dual-Screen Drop Shockwave Burst Rings!
+    // 4. Minimalist Dual-Screen Optical Ripple Rings on Drop Release (fast, crisp, refined)
     if (self.burstActive) {
         CGFloat t = clamp01f(self.burstT);
         for (int r = 0; r < 2; r++) {
-            CGFloat rt = clamp01f((t - r * 0.14) / (1.0 - r * 0.14));
+            CGFloat rt = clamp01f((t - r * 0.16) / (1.0 - r * 0.16));
             if (rt <= 0.0 || rt >= 1.0) continue;
             CGFloat ease = 1.0 - pow(1.0 - rt, 3.0);
-            CGFloat radius = 16.0 + ease * (162.0 - r * 24.0);
-            CGFloat ringAlpha = (1.0 - rt) * (1.0 - rt) * (r == 0 ? 0.95 : 0.70);
+            CGFloat radius = 14.0 + ease * (132.0 - r * 26.0);
+            CGFloat ringAlpha = (1.0 - rt) * (1.0 - rt) * (r == 0 ? 0.90 : 0.58);
 
             CGContextSaveGState(ctx);
-            CGColorRef ringGlow = CGColorCreateSRGB(c1r, c1g, c1b, ringAlpha);
-            CGContextSetShadowWithColor(ctx, CGSizeZero, 16.0, ringGlow);
+            CGColorRef ringGlow = CGColorCreateSRGB(lockR, lockG, lockB, ringAlpha * 0.75);
+            CGContextSetShadowWithColor(ctx, CGSizeZero, 10.0, ringGlow);
             CGColorRelease(ringGlow);
-            CGContextSetLineWidth(ctx, (4.5 - 2.5 * rt));
-            CGContextSetRGBStrokeColor(ctx, r == 0 ? 0.95 : c1r, r == 0 ? 1.0 : c1g, 1.0, ringAlpha);
+            CGContextSetLineWidth(ctx, (r == 0 ? 2.2 : 1.4) * (1.0 - 0.45 * rt));
+            CGContextSetRGBStrokeColor(ctx, r == 0 ? 0.96 : lockR, r == 0 ? 1.0 : lockG, r == 0 ? 1.0 : lockB, ringAlpha);
             CGContextStrokeEllipseInRect(ctx, CGRectMake(corePt.x - radius, corePt.y - radius, radius * 2.0, radius * 2.0));
             CGContextRestoreGState(ctx);
         }
@@ -426,14 +486,14 @@ static inline NSPoint glEdgeToViewPt(int edgeBit, CGFloat W, CGFloat H, CGFloat 
 @implementation GLEdgeFXWindow
 
 - (instancetype)init {
-    self = [super initWithContentRect:NSMakeRect(0, 0, 180, 600)
+    self = [super initWithContentRect:NSMakeRect(0, 0, 160, 600)
                             styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                               backing:NSBackingStoreBuffered
                                 defer:NO];
     if (self) {
         self.opaque = NO;
         self.backgroundColor = [NSColor clearColor];
-        self.level = NSStatusWindowLevel + 2;
+        self.level = NSPopUpMenuWindowLevel + 2;
         self.hasShadow = NO;
         self.ignoresMouseEvents = YES;
         self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
@@ -448,7 +508,7 @@ static inline NSPoint glEdgeToViewPt(int edgeBit, CGFloat W, CGFloat H, CGFloat 
     NSScreen *scr = [NSScreen mainScreen];
     if (!scr) return;
     NSRect f = scr.frame;
-    CGFloat depth = 188.0;
+    CGFloat depth = 160.0;
     NSRect target;
     if (edgeBit == GL_EDGE_RIGHT) {
         target = NSMakeRect(f.origin.x + f.size.width - depth, f.origin.y, depth, f.size.height);
@@ -473,13 +533,14 @@ static inline NSPoint glEdgeToViewPt(int edgeBit, CGFloat W, CGFloat H, CGFloat 
         }
         GLEdgeFXView *v = strongSelf.fxView;
         v.animT += (1.0 / 60.0);
-        v.smoothNormPos += (v.targetNormPos - v.smoothNormPos) * 0.28f;
+        v.smoothNormPos += (v.targetNormPos - v.smoothNormPos) * 0.30f;
 
         float targetHover = (v.phase >= 2) ? 1.0f : 0.0f;
-        v.hoverMix += (targetHover - v.hoverMix) * 0.22f;
+        float hRate = (targetHover > v.hoverMix) ? 0.28f : 0.20f;
+        v.hoverMix += (targetHover - v.hoverMix) * hRate;
 
         if (v.burstActive) {
-            v.burstT += (1.0f / 60.0f) * 1.95f;
+            v.burstT += (1.0f / 60.0f) * 2.25f;
             if (v.burstT >= 1.0f) {
                 v.burstActive = NO;
                 v.burstT = 1.0f;
@@ -489,9 +550,9 @@ static inline NSPoint glEdgeToViewPt(int edgeBit, CGFloat W, CGFloat H, CGFloat 
 
         float targetAlpha = (v.phase > 0 || v.burstActive) ? 1.0f : 0.0f;
         if (targetAlpha > v.alphaMix) {
-            v.alphaMix = MIN(1.0f, v.alphaMix + 0.14f);
+            v.alphaMix = MIN(1.0f, v.alphaMix + 0.16f);
         } else {
-            v.alphaMix = MAX(0.0f, v.alphaMix - 0.075f);
+            v.alphaMix = MAX(0.0f, v.alphaMix - 0.09f);
         }
 
         if (v.alphaMix <= 0.004f && !v.burstActive && v.phase == 0) {
@@ -592,17 +653,24 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     self.highlighted = YES;
+    gPortalHovering = true;
+    // Tactile magnetic lock-on click on Force Touch trackpad -> unmistakable "ready to release!"
+    [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternAlignment
+                                                       performanceTime:NSHapticFeedbackPerformanceTimeNow];
     emitLocalEdgeFXThrottled(self.edgeBit, [self currentNormPos], 2, true);
     return NSDragOperationCopy;
 }
 
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    self.highlighted = YES;
+    gPortalHovering = true;
     emitLocalEdgeFXThrottled(self.edgeBit, [self currentNormPos], 2, false);
     return NSDragOperationCopy;
 }
 
 - (void)draggingExited:(id<NSDraggingInfo>)sender {
     self.highlighted = NO;
+    gPortalHovering = false;
     emitLocalEdgeFXThrottled(self.edgeBit, [self currentNormPos], 1, true);
 }
 
@@ -620,6 +688,7 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
         }
     }
     self.highlighted = NO;
+    gPortalHovering = false;
     gIsDraggingFiles = false;
     gLeftMouseDown = false;
     [self.window orderOut:nil];
@@ -629,6 +698,8 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
         return NO;
     }
 
+    [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternLevelChange
+                                                       performanceTime:NSHapticFeedbackPerformanceTimeNow];
     float normPos = [self currentNormPos];
     NSString *joined = [paths componentsJoinedByString:@"\n"];
     int edge = self.edgeBit;
@@ -650,14 +721,15 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
 @implementation GLEdgePortalWindow
 
 - (instancetype)init {
-    self = [super initWithContentRect:NSMakeRect(0, 0, 64, 400)
+    self = [super initWithContentRect:NSMakeRect(0, 0, 68, 400)
                             styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                               backing:NSBackingStoreBuffered
                                 defer:NO];
     if (self) {
         self.opaque = NO;
         self.backgroundColor = [NSColor clearColor];
-        self.level = NSStatusWindowLevel + 1;
+        // Above menu bar so TOP edge drop works all the way to y=0 with ZERO 20pt dead zone!
+        self.level = NSPopUpMenuWindowLevel + 1;
         self.hasShadow = NO;
         self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
         self.portalView = [[GLEdgePortalView alloc] initWithFrame:self.contentView.bounds];
@@ -672,17 +744,21 @@ static void emitLocalEdgeFXThrottled(int edgeBit, float normPos, int phaseCode, 
     if (!scr) return;
     NSRect f = scr.frame;
     NSRect target;
-    CGFloat barThick = 64.0;
-    CGFloat barH = f.size.height * 0.90;
-    CGFloat barW = f.size.width * 0.84;
+    CGFloat barThick = 68.0;
+    CGFloat barH = f.size.height * 0.96;
+    CGFloat barW = f.size.width * 0.96;
     if (edgeBit == GL_EDGE_RIGHT) {
         target = NSMakeRect(f.origin.x + f.size.width - barThick, f.origin.y + (f.size.height - barH) / 2.0, barThick, barH);
     } else if (edgeBit == GL_EDGE_LEFT) {
         target = NSMakeRect(f.origin.x, f.origin.y + (f.size.height - barH) / 2.0, barThick, barH);
     } else if (edgeBit == GL_EDGE_TOP) {
-        target = NSMakeRect(f.origin.x + (f.size.width - barW) / 2.0, f.origin.y + f.size.height - barThick - 20.0, barW, barThick);
+        target = NSMakeRect(f.origin.x + (f.size.width - barW) / 2.0, f.origin.y + f.size.height - barThick, barW, barThick);
     } else {
         target = NSMakeRect(f.origin.x + (f.size.width - barW) / 2.0, f.origin.y, barW, barThick);
+    }
+    if (self.activeEdge != edgeBit) {
+        self.portalView.highlighted = NO;
+        gPortalHovering = false;
     }
     self.activeEdge = edgeBit;
     self.portalView.edgeBit = edgeBit;
@@ -1302,16 +1378,33 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
     }
     if (type == kCGEventLeftMouseUp) {
         bool wasDragging = gIsDraggingFiles;
+        bool wasHovering = gPortalHovering;
         gLeftMouseDown = false;
         gIsDraggingFiles = false;
-        if (wasDragging) {
-            emitLocalEdgeFXThrottled(0, 0.5f, 0, true);
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (gPortalWin && gPortalWin.isVisible) {
-                [gPortalWin orderOut:nil];
+        if (wasHovering) {
+            // Let Cocoa finish delivering performDragOperation: cleanly before fallback cleanup!
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (!gIsDraggingFiles && gPortalWin && gPortalWin.isVisible) {
+                    gPortalWin.portalView.highlighted = NO;
+                    gPortalHovering = false;
+                    [gPortalWin orderOut:nil];
+                    if (gLastFXCallbackPhase != 3) {
+                        emitLocalEdgeFXThrottled(0, 0.5f, 0, true);
+                    }
+                }
+            });
+        } else {
+            if (wasDragging) {
+                emitLocalEdgeFXThrottled(0, 0.5f, 0, true);
             }
-        });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (gPortalWin && gPortalWin.isVisible) {
+                    gPortalWin.portalView.highlighted = NO;
+                    gPortalHovering = false;
+                    [gPortalWin orderOut:nil];
+                }
+            });
+        }
     }
 
     if (gLinkedEdges != 0 && (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged)) {
@@ -1360,8 +1453,11 @@ static CGEventRef glEventTapCallback(CGEventTapProxy proxy, CGEventType type, CG
                 } else {
                     normPos = clamp01f((float)((pt.x - scr.origin.x) / scr.size.width));
                 }
-                int phase = (bestDist <= 72.0) ? 2 : 1; // 2=hover flare, 1=armed glow
-                emitLocalEdgeFXThrottled(targetEdge, normPos, phase, false);
+                // Truth-synced state: ONLY enter phase=2 (Ready-to-Drop liquid-glass arch) when Cocoa's
+                // actual drop catcher confirmed draggingEntered:, so releasing when locked is 100% guaranteed to send!
+                if (!gPortalHovering) {
+                    emitLocalEdgeFXThrottled(targetEdge, normPos, 1, false);
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (!gPortalWin.isVisible || gPortalWin.activeEdge != targetEdge) {
                         [gPortalWin showOnEdge:targetEdge];

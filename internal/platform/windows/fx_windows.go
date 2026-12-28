@@ -10,8 +10,12 @@ import (
 	"github.com/NeoXue-ai/GlideLink/internal/platform"
 )
 
-// edgeFXRenderer renders a 60fps, per-pixel premultiplied-ARGB Aurora Wormhole overlay
-// onto d.fxHwnd via Win32 UpdateLayeredWindow (ULW_ALPHA). Zero text clutter, zero external deps, zero idle CPU!
+// edgeFXRenderer renders a 60fps, per-pixel premultiplied-ARGB Liquid-Optics Magnetic Seam overlay
+// onto d.fxHwnd via Win32 UpdateLayeredWindow (ULW_ALPHA).
+// - State 1 (armed): quiet, razor-thin Glacier Ice-Blue optical bezel hairline (guiding)
+// - State 2 (hover): Dynamic-Island-style smoked liquid-glass arch blooms out of bezel +
+//                    shifts to luminous Aqua-Emerald + crisp pure-white minimalist directional arrow
+// - State 3 (burst): arch absorbs into bezel + dual crisp thin optical ripple rings across both screens
 type edgeFXRenderer struct {
 	memDC   uintptr
 	hBitmap uintptr
@@ -138,16 +142,20 @@ func (d *Driver) tickEdgeFXOnUI() {
 	fx := &d.fx
 	const dt = 1.0 / 60.0
 	fx.animT += dt
-	fx.smoothNormPos += (fx.targetNormPos - fx.smoothNormPos) * 0.28
+	fx.smoothNormPos += (fx.targetNormPos - fx.smoothNormPos) * 0.30
 
 	targetHover := float32(0)
 	if fx.phase >= 2 {
 		targetHover = 1
 	}
-	fx.hoverMix += (targetHover - fx.hoverMix) * 0.22
+	hRate := float32(0.20)
+	if targetHover > fx.hoverMix {
+		hRate = 0.28
+	}
+	fx.hoverMix += (targetHover - fx.hoverMix) * hRate
 
 	if fx.burstActive {
-		fx.burstT += float32(dt) * 1.95
+		fx.burstT += float32(dt) * 2.25
 		if fx.burstT >= 1.0 {
 			fx.burstActive = false
 			fx.burstT = 1.0
@@ -160,12 +168,12 @@ func (d *Driver) tickEdgeFXOnUI() {
 		targetAlpha = 1
 	}
 	if targetAlpha > fx.alphaMix {
-		fx.alphaMix += 0.14
+		fx.alphaMix += 0.16
 		if fx.alphaMix > 1 {
 			fx.alphaMix = 1
 		}
 	} else {
-		fx.alphaMix -= 0.075
+		fx.alphaMix -= 0.09
 		if fx.alphaMix < 0 {
 			fx.alphaMix = 0
 		}
@@ -191,12 +199,11 @@ func (d *Driver) renderEdgeFXFrame() {
 	sw, sh := d.ScreenSize()
 	vertical := fx.edge == identity.EdgeLeft || fx.edge == identity.EdgeRight
 
-	// Crisp floating viewport hugging the active edge around the cursor hotspot (fast <1.5ms even on 4K/HiDPI!)
-	const depth int32 = 270
-	const span int32 = 680
+	const depth int32 = 220
+	const span int32 = 520
 
 	var winW, winH, winX, winY int32
-	var sc float32 // hotspot coordinate along local span axis
+	var sc float32
 
 	if vertical {
 		winW = depth
@@ -248,222 +255,277 @@ func (d *Driver) renderEdgeFXFrame() {
 	a := fx.alphaMix
 	hov := fx.hoverMix
 	burstFlash := float32(0)
+	archRetract := float32(1)
 	if fx.burstActive {
-		inv := 1.0 - clamp01(fx.burstT)
+		bt := clamp01(fx.burstT)
+		inv := 1.0 - bt
 		burstFlash = inv * inv
+		r := 1.0 - clamp01(bt*2.8)
+		archRetract = r * r
 		if a < inv {
 			a = inv
 		}
 	}
-	breath := float32(0.90 + 0.10*math.Sin(fx.animT*3.8))
+	archVis := hov * archRetract
+	breath := float32(0.92 + 0.08*math.Sin(fx.animT*3.0))
 
-	// Dual palettes: Send = Electric Cyan -> Cobalt -> Violet; Receive = Mint Aqua -> Neon Emerald -> Sky
-	var c1r, c1g, c1b, c2r, c2g, c2b, c3r, c3g, c3b float32
+	// Dual-state color temperature:
+	// Armed (hov=0): cool Glacier Ice-Blue (112, 199, 255)
+	// Hover (hov=1): unmistakable luminous Aqua-Emerald (Send: 33, 230, 199; Receive: 46, 240, 168)
+	const armedR, armedG, armedB = float32(112), float32(199), float32(255)
+	lockR, lockG, lockB := float32(33), float32(230), float32(199)
 	if fx.isReceive {
-		c1r, c1g, c1b = 20, 250, 214
-		c2r, c2g, c2b = 16, 214, 148
-		c3r, c3g, c3b = 56, 178, 255
-	} else {
-		c1r, c1g, c1b = 16, 224, 255
-		c2r, c2g, c2b = 72, 122, 255
-		c3r, c3g, c3b = 158, 66, 255
+		lockR, lockG, lockB = 46, 240, 168
 	}
+	accR := armedR + (lockR-armedR)*hov
+	accG := armedG + (lockG-armedG)*hov
+	accB := armedB + (lockB-armedB)*hov
 
-	// Precompute inverse scales for ultra-fast inner pixel shader loop (no exp/sqrt per pixel!)
-	coreDepth := (108.0 + 62.0*hov + 55.0*burstFlash) * breath
-	coreSpan := (185.0 + 75.0*hov + 55.0*burstFlash) * breath
-	invCoreD := 1.0 / coreDepth
-	invCoreS := 1.0 / coreSpan
-	filSpan := 130.0 + 95.0*hov + 75.0*burstFlash
-	invFilS := 1.0 / filSpan
-
-	// Evaluate aurora wash + plasma core + bezel filament across the pixel grid
 	wI := int(winW)
 	hI := int(winH)
 	bits := fx.bits
 
-	// Precompute outer loop bounds so pixels far from the glow cost 0ns
-	maxD := int(coreDepth*1.75) + 4
+	// Precompute raised-cosine Liquid-Glass Arch height & normal-scale along the span axis (0 trig inside pixel loop!)
+	spanLen := wI
+	if vertical {
+		spanLen = hI
+	}
+	if spanLen > 160 {
+		if sc < 76 {
+			sc = 76
+		}
+		if sc > float32(spanLen)-76 {
+			sc = float32(spanLen) - 76
+		}
+	}
+	var archH [span]float32
+	var archInvNorm [span]float32
+	halfW := float32(102.0 + 12.0*archVis)
+	archD := float32(64.0 * archVis)
+	if archVis > 0.015 {
+		for sIdx := 0; sIdx < spanLen; sIdx++ {
+			ds := float32(sIdx) - sc
+			u := ds / halfW
+			if u > -1.0 && u < 1.0 {
+				angle := float64(u) * math.Pi
+				bell := 0.5 * (1.0 + math.Cos(angle))
+				hVal := float32(float64(archD) * math.Pow(bell, 1.35))
+				archH[sIdx] = hVal
+				// Analytical derivative dd/ds for true Euclidean SDF anti-aliasing
+				dbell := -0.5 * math.Sin(angle) * (math.Pi / float64(halfW))
+				slope := float64(archD) * 1.35 * math.Pow(math.Max(bell, 1e-6), 0.35) * dbell
+				archInvNorm[sIdx] = float32(1.0 / math.Sqrt(1.0+slope*slope))
+			} else {
+				archInvNorm[sIdx] = 1.0
+			}
+		}
+	}
+
+	haloD := (44.0 + 34.0*hov + 48.0*burstFlash) * breath
+	haloS := (124.0 + 54.0*hov + 85.0*burstFlash) * breath
+	invHaloD := 1.0 / haloD
+	invHaloS := 1.0 / haloS
+	filSpan := (102.0 + 56.0*hov + 112.0*burstFlash) * breath
+	invFilS := 1.0 / filSpan
+	filThick := 3.2 + 1.8*hov + 2.6*burstFlash
+
+	maxD := int(math.Max(float64(haloD*1.6), float64(archD+26.0))) + 4
 	if maxD > int(depth) {
 		maxD = int(depth)
 	}
+
 	for y := 0; y < hI; y++ {
 		rowOff := y * wI * 4
 		for x := 0; x < wI; x++ {
 			var dd, ds float32
+			var sIdx int
 			switch fx.edge {
 			case identity.EdgeLeft:
 				dd = float32(x)
 				ds = float32(y) - sc
+				sIdx = y
 			case identity.EdgeRight:
 				dd = float32(wI - 1 - x)
 				ds = float32(y) - sc
+				sIdx = y
 			case identity.EdgeTop:
 				dd = float32(y)
 				ds = float32(x) - sc
+				sIdx = x
 			default:
 				dd = float32(hI - 1 - y)
 				ds = float32(x) - sc
+				sIdx = x
 			}
 			if int(dd) > maxD {
 				continue
 			}
 
-			// Smooth feathered elliptical nebula falloff (0 at boundary -> zero box seams!)
-			nd := dd * invCoreD
-			ns := ds * invCoreS
+			// 1. Tight, whisper-clean optical bezel rim halo
+			var outR, outG, outB, outA float32
+			nd := dd * invHaloD
+			ns := ds * invHaloS
 			r2 := nd*nd + ns*ns
-
-			// Edge-hugging subtle wash along the span (feathers to 0 near span ends)
-			spanFade := float32(1.0)
-			if vertical {
-				edgeDist := float32(minInt(y, hI-1-y))
-				if edgeDist < 64 {
-					spanFade = edgeDist / 64.0
-				}
-			} else {
-				edgeDist := float32(minInt(x, wI-1-x))
-				if edgeDist < 64 {
-					spanFade = edgeDist / 64.0
+			if r2 < 2.4 {
+				t := 1.0 - r2/2.4
+				halo := t * t * t * (0.24 + 0.24*hov + 0.30*burstFlash) * a
+				if halo > 0.002 {
+					outR = accR * halo
+					outG = accG * halo
+					outB = accB * halo
+					outA = halo
 				}
 			}
 
-			var glow float32
-			if r2 < 2.8 {
-				t := 1.0 - r2/2.8
-				t2 := t * t
-				glow = t2 * t * (0.68 + 0.32*hov + 0.35*burstFlash)
-			}
-
-			// Broad slim bezel aurora ribbon
-			wash := float32(0)
-			if dd < 90 {
-				wd := 1.0 - dd/90.0
-				wash = wd * wd * wd * (0.28 + 0.22*hov + 0.28*burstFlash) * spanFade
-			}
-
-			// Razor-sharp white-hot bezel filament at d = 0..16px
-			fil := float32(0)
+			// 2. Razor-sharp tapered luminous bezel hairline
 			fs := ds * invFilS
-			if dd < 18 && fs > -1.0 && fs < 1.0 {
+			if dd < filThick+7.0 && fs > -1.0 && fs < 1.0 {
 				se := 1.0 - fs*fs
-				de := float32(1.0) / (1.0 + dd*dd*0.095)
-				fil = de * se * se * (0.85 + 0.15*hov + 0.30*burstFlash)
+				se2 := se * se
+				var de float32
+				if dd <= filThick {
+					de = 1.0
+				} else {
+					t := 1.0 - (dd-filThick)/7.0
+					de = t * t * 0.55
+				}
+				filA := de * se2 * (0.72 + 0.28*hov + 0.25*burstFlash) * a
+				if filA > 1 {
+					filA = 1
+				}
+				if filA > 0.002 {
+					wMix := clamp01(se2 * 0.85)
+					fr := accR + (246-accR)*wMix
+					fg := accG + (253-accG)*wMix
+					fb := accB + (255-accB)*wMix
+					inv := 1.0 - filA
+					outR = fr*filA + outR*inv
+					outG = fg*filA + outG*inv
+					outB = fb*filA + outB*inv
+					outA = filA + outA*inv
+				}
 			}
 
-			tot := glow + wash + fil*0.9
-			if tot <= 0.004 {
+			// 3. Magnetic Smoked Liquid-Glass Arch (ONLY visible when locked in real drop zone!)
+			if archVis > 0.015 {
+				ah := archH[sIdx]
+				if ah > 0.2 {
+					perpDist := (dd - ah) * archInvNorm[sIdx]
+
+					// 3a. Soft external luminous bloom hugging the arch meniscus
+					if perpDist > -1.0 && perpDist < 18.0 {
+						t := 1.0 - clamp01((perpDist+1.0)/19.0)
+						gA := t * t * 0.34 * archVis * a
+						outR += accR * gA
+						outG += accG * gA
+						outB += accB * gA
+						outA = outA + gA*(1.0-outA)
+					}
+
+					// 3b. Translucent obsidian smoked-glass interior (alpha-over composite for crisp contrast on white & dark wallpapers)
+					if perpDist < 1.2 {
+						cov := clamp01((0.9 - perpDist) / 1.8)
+						// Subtle vertical sheen toward arch crest
+						crestFrac := clamp01(dd / (ah + 1.0))
+						gR := 8.0 + accR*0.18*crestFrac
+						gG := 16.0 + accG*0.24*crestFrac
+						gB := 26.0 + accB*0.26*crestFrac
+						glassA := cov * (0.85 - 0.14*crestFrac) * archVis * a
+						inv := 1.0 - glassA
+						outR = gR*glassA + outR*inv
+						outG = gG*glassA + outG*inv
+						outB = gB*glassA + outB*inv
+						outA = glassA + outA*inv
+					}
+
+					// 3c. Razor-crisp 1.9px luminous specular meniscus border along the arch curve
+					absP := absF32(perpDist)
+					if absP < 2.6 {
+						rimCov := clamp01(1.0 - absP/2.2)
+						rimCov = rimCov * rimCov
+						rimA := rimCov * 0.94 * archVis * a
+						rr := 185.0 + accR*0.27
+						rg := 228.0 + accG*0.11
+						rb := 238.0 + accB*0.07
+						inv := 1.0 - rimA
+						outR = rr*rimA + outR*inv
+						outG = rg*rimA + outG*inv
+						outB = rb*rimA + outB*inv
+						outA = rimA + outA*inv
+					}
+				}
+			}
+
+			if outA <= 0.002 {
 				continue
 			}
-
-			// Smooth spectral mix from bright cyan core -> cobalt -> luminous violet fringe
-			colorT := clamp01(nd*0.85 + absF32(ns)*0.35)
-			var r, g, b float32
-			if colorT < 0.5 {
-				u := colorT * 2.0
-				r = c1r + (c2r-c1r)*u
-				g = c1g + (c2g-c1g)*u
-				b = c1b + (c2b-c1b)*u
-			} else {
-				u := (colorT - 0.5) * 2.0
-				r = c2r + (c3r-c2r)*u
-				g = c2g + (c3g-c2g)*u
-				b = c2b + (c3b-c2b)*u
+			if outA > 1 {
+				outA = 1
 			}
-
-			// Add white-hot nucleus near bezel filament & core
-			whiteHot := clamp01(fil*0.88 + glow*glow*0.55)
-			r = r + (255-r)*whiteHot
-			g = g + (255-g)*whiteHot
-			b = b + (255-b)*whiteHot
-
-			alpha := clamp01(tot * a)
 			idx := rowOff + x*4
-			bits[idx+0] = byte(b * alpha)
-			bits[idx+1] = byte(g * alpha)
-			bits[idx+2] = byte(r * alpha)
-			bits[idx+3] = byte(alpha * 255)
+			bits[idx+0] = clampByte(outB)
+			bits[idx+1] = clampByte(outG)
+			bits[idx+2] = clampByte(outR)
+			bits[idx+3] = clampByte(outA * 255.0)
 		}
 	}
 
-	// Layer 3: Animated Directional Energy Chevron Waves (flow OUT into seam on Send, IN on Receive)
-	waveSpeed := 0.85 + 0.75*float64(hov)
-	for i := 0; i < 4; i++ {
-		u := math.Mod(fx.animT*waveSpeed+float64(i)/4.0, 1.0)
-		u32 := float32(u)
-		maxDist := float32(106.0 + 36.0*hov)
-		var dWave float32
+	// Layer 4: Minimalist SF-Style Pure-White Vector Arrow inside the Liquid-Glass Arch (ZERO text!)
+	iconVis := clamp01((archVis - 0.18) / 0.82)
+	if iconVis > 0.01 {
+		pulse := float32(math.Sin(fx.animT*4.4) * 3.2)
+		dCenter := archD * 0.45
+		dirSign := float32(-1.0) // Send: arrow points INTO bezel (d -> 0)
 		if fx.isReceive {
-			dWave = 8.0 + u32*maxDist
+			dirSign = 1.0 // Receive: arrow points OUT of bezel
+			dCenter += pulse
 		} else {
-			dWave = maxDist*(1.0-u32) + 8.0
+			dCenter -= pulse
 		}
-		env := float32(math.Sin(u * math.Pi))
-		wAlpha := env * env * (0.36 + 0.52*hov) * a
-		if wAlpha < 0.02 {
-			continue
-		}
-		wSpan := (48.0 + 42.0*hov) * (0.65 + 0.45*(1.0-u32))
-		tipOff := float32(-14.0)
-		if fx.isReceive {
-			tipOff = 14.0
-		}
-		drawEnergyChevron(bits, wI, hI, fx.edge, sc, dWave, tipOff, wSpan, 2.2+1.2*hov, 215, 248, 255, wAlpha)
+		scale := 0.75 + 0.25*iconVis
+		stemHalf := float32(7.8) * scale
+		headSpan := float32(6.8) * scale
+
+		tx, ty := fxEdgeToLocal(fx.edge, wI, hI, dCenter-dirSign*stemHalf, sc)
+		px, py := fxEdgeToLocal(fx.edge, wI, hI, dCenter+dirSign*stemHalf, sc)
+		w1x, w1y := fxEdgeToLocal(fx.edge, wI, hI, dCenter+dirSign*(stemHalf-headSpan), sc-headSpan)
+		w2x, w2y := fxEdgeToLocal(fx.edge, wI, hI, dCenter+dirSign*(stemHalf-headSpan), sc+headSpan)
+
+		arrowA := 0.96 * iconVis * a
+		// Soft accent glow behind the pure-white vector arrow
+		drawCrispSegment(bits, wI, hI, tx, ty, px, py, 4.6, accR, accG, accB, arrowA*0.30)
+		drawCrispSegment(bits, wI, hI, w1x, w1y, px, py, 4.6, accR, accG, accB, arrowA*0.30)
+		drawCrispSegment(bits, wI, hI, w2x, w2y, px, py, 4.6, accR, accG, accB, arrowA*0.30)
+		// Razor-sharp pure-white foreground stroke
+		drawCrispSegment(bits, wI, hI, tx, ty, px, py, 1.55, 255, 255, 255, arrowA)
+		drawCrispSegment(bits, wI, hI, w1x, w1y, px, py, 1.55, 255, 255, 255, arrowA)
+		drawCrispSegment(bits, wI, hI, w2x, w2y, px, py, 1.55, 255, 255, 255, arrowA)
 	}
 
-	// Layer 4: 20 Shimmering Luminescent Energy Sparks / Particles
-	for i := 0; i < 20; i++ {
-		seed := float64(i*37 + 13)
-		rate := 0.55 + 0.55*math.Mod(seed*0.137, 1.0) + 0.45*float64(hov)
-		u := math.Mod(fx.animT*rate+math.Mod(seed*0.293, 1.0), 1.0)
-		u32 := float32(u)
-		maxPD := float32(115.0 + 55.0*hov)
-		var dP float32
-		if fx.isReceive {
-			dP = 6.0 + u32*maxPD
-		} else {
-			dP = maxPD*(1.0-u32) + 6.0
-		}
-		spread := float32((math.Mod(seed*0.618, 1.0) - 0.5) * (240.0 + 100.0*float64(hov)))
-		funnel := float32(0.35 + 0.85*(1.0-u32))
-		if fx.isReceive {
-			funnel = 0.35 + 0.85*u32
-		}
-		sP := sc + spread*funnel + float32(math.Sin(fx.animT*3.0+seed)*7.0)
-		env := float32(math.Sin(u * math.Pi))
-		pAlpha := env * (0.48 + 0.48*hov) * a
-		rad := float32(2.0 + 2.2*math.Mod(seed*0.41, 1.0) + 0.8*float64(hov))
-		px, py := fxEdgeToLocal(fx.edge, wI, hI, dP, sP)
-		drawGlowDot(bits, wI, hI, px, py, rad*2.6, c1r, c1g, c1b, pAlpha*0.40)
-		drawGlowDot(bits, wI, hI, px, py, rad, 248, 252, 255, pAlpha)
-	}
-
-	// Layer 5: Synchronized Dual-Screen Drop Shockwave Burst Rings!
+	// Layer 5: Minimalist Dual-Screen Optical Ripple Rings on Drop Release
 	if fx.burstActive {
 		t := clamp01(fx.burstT)
 		cx, cy := fxEdgeToLocal(fx.edge, wI, hI, 0, sc)
 		for rIdx := 0; rIdx < 2; rIdx++ {
-			off := float32(rIdx) * 0.14
+			off := float32(rIdx) * 0.16
 			rt := clamp01((t - off) / (1.0 - off))
 			if rt <= 0 || rt >= 1 {
 				continue
 			}
 			ease := 1.0 - (1.0-rt)*(1.0-rt)*(1.0-rt)
-			radius := 18.0 + ease*(220.0-float32(rIdx)*34.0)
-			rAlpha := (1.0 - rt) * (1.0 - rt)
+			radius := 16.0 + ease*(172.0-float32(rIdx)*34.0)
+			rAlpha := (1.0 - rt) * (1.0 - rt) * 0.90
+			thick := float32(2.4) * (1.0 - 0.45*rt)
+			rr, gg, bb := float32(246), float32(255), float32(255)
 			if rIdx == 1 {
-				rAlpha *= 0.72
+				rAlpha *= 0.62
+				thick = float32(1.6) * (1.0 - 0.45*rt)
+				rr, gg, bb = lockR, lockG, lockB
 			}
-			rr, gg, bb := float32(245), float32(255), float32(255)
-			if rIdx == 1 {
-				rr, gg, bb = c1r, c1g, c1b
-			}
-			drawShockwaveRing(bits, wI, hI, cx, cy, radius, 5.2-2.6*rt, rr, gg, bb, rAlpha)
+			drawOpticalRing(bits, wI, hI, cx, cy, radius, thick, rr, gg, bb, rAlpha)
 		}
 	}
 
-	// Commit 32-bit per-pixel premultiplied ARGB surface atomically via UpdateLayeredWindow FIRST,
-	// then ensure TOPMOST visibility without stealing focus (zero empty-frame flash!)
 	ptDst := point{X: winX, Y: winY}
 	ptSrc := point{X: 0, Y: 0}
 	sz := sizeStruct{Cx: winW, Cy: winH}
@@ -505,6 +567,21 @@ func fxEdgeToLocal(edge identity.Edge, w, h int, d, s float32) (float32, float32
 	}
 }
 
+func blendOverPremul(dst []byte, idx int, r, g, b, a float32) {
+	if a <= 0.003 {
+		return
+	}
+	if a > 1 {
+		a = 1
+	}
+	inv := 1.0 - a
+	dst[idx+0] = clampByte(b*a + float32(dst[idx+0])*inv)
+	dst[idx+1] = clampByte(g*a + float32(dst[idx+1])*inv)
+	dst[idx+2] = clampByte(r*a + float32(dst[idx+2])*inv)
+	na := a + (float32(dst[idx+3])/255.0)*inv
+	dst[idx+3] = clampByte(na * 255.0)
+}
+
 func blendAddPremul(dst []byte, idx int, r, g, b, a float32) {
 	if a <= 0.003 {
 		return
@@ -512,7 +589,6 @@ func blendAddPremul(dst []byte, idx int, r, g, b, a float32) {
 	if a > 1 {
 		a = 1
 	}
-	// Screen / additive-feel premultiplied blend for luminous energy FX
 	dst[idx+0] = clampByte(float32(dst[idx+0]) + b*a)
 	dst[idx+1] = clampByte(float32(dst[idx+1]) + g*a)
 	dst[idx+2] = clampByte(float32(dst[idx+2]) + r*a)
@@ -520,52 +596,49 @@ func blendAddPremul(dst []byte, idx int, r, g, b, a float32) {
 	dst[idx+3] = clampByte(na * 255.0)
 }
 
-func drawGlowDot(dst []byte, w, h int, cx, cy, rad, r, g, b, alpha float32) {
-	if alpha <= 0.01 || rad <= 0.4 {
+// drawCrispSegment draws a sub-pixel antialiased round-capped vector line segment (exact capsule SDF).
+func drawCrispSegment(dst []byte, w, h int, x0, y0, x1, y1, radius, r, g, b, alpha float32) {
+	if alpha <= 0.008 || radius <= 0.2 {
 		return
 	}
-	x0 := maxInt(0, int(cx-rad-1))
-	x1 := minInt(w-1, int(cx+rad+1))
-	y0 := maxInt(0, int(cy-rad-1))
-	y1 := minInt(h-1, int(cy+rad+1))
-	invR2 := 1.0 / (rad * rad)
-	for y := y0; y <= y1; y++ {
-		dy := float32(y) - cy
-		dy2 := dy * dy
+	pad := radius + 2.0
+	minX := maxInt(0, int(math.Floor(float64(minF32(x0, x1)-pad))))
+	maxX := minInt(w-1, int(math.Ceil(float64(maxF32(x0, x1)+pad))))
+	minY := maxInt(0, int(math.Floor(float64(minF32(y0, y1)-pad))))
+	maxY := minInt(h-1, int(math.Ceil(float64(maxF32(y0, y1)+pad))))
+
+	vx := x1 - x0
+	vy := y1 - y0
+	vLen2 := vx*vx + vy*vy
+	if vLen2 < 1e-4 {
+		vLen2 = 1e-4
+	}
+	invVLen2 := 1.0 / vLen2
+
+	for y := minY; y <= maxY; y++ {
+		py := float32(y) - y0
 		row := y * w * 4
-		for x := x0; x <= x1; x++ {
-			dx := float32(x) - cx
-			d2 := (dx*dx + dy2) * invR2
-			if d2 >= 1.0 {
+		for x := minX; x <= maxX; x++ {
+			px := float32(x) - x0
+			proj := clamp01((px*vx + py*vy) * invVLen2)
+			dx := px - proj*vx
+			dy := py - proj*vy
+			dist := float32(math.Sqrt(float64(dx*dx + dy*dy)))
+			if dist >= radius+1.3 {
 				continue
 			}
-			f := (1.0 - d2)
-			blendAddPremul(dst, row+x*4, r, g, b, f*f*alpha)
+			cov := clamp01((radius + 0.75 - dist) / 1.5)
+			blendOverPremul(dst, row+x*4, r, g, b, cov*alpha)
 		}
 	}
 }
 
-func drawEnergyChevron(dst []byte, w, h int, edge identity.Edge, sc, dWave, tipOff, span, thick, r, g, b, alpha float32) {
-	steps := int(span * 1.4)
-	if steps < 24 {
-		steps = 24
-	}
-	for i := 0; i <= steps; i++ {
-		t := (float32(i)/float32(steps))*2.0 - 1.0 // -1 .. +1
-		d := dWave + tipOff*(1.0-t*t)
-		s := sc + t*span
-		edgeFade := 1.0 - t*t
-		px, py := fxEdgeToLocal(edge, w, h, d, s)
-		drawGlowDot(dst, w, h, px, py, thick, r, g, b, alpha*edgeFade*0.55)
-	}
-}
-
-func drawShockwaveRing(dst []byte, w, h int, cx, cy, radius, thick, r, g, b, alpha float32) {
+func drawOpticalRing(dst []byte, w, h int, cx, cy, radius, thick, r, g, b, alpha float32) {
 	if alpha <= 0.01 {
 		return
 	}
-	outer := radius + thick*2.5
-	inner := radius - thick*2.5
+	outer := radius + thick*2.6
+	inner := radius - thick*2.6
 	if inner < 0 {
 		inner = 0
 	}
@@ -575,7 +648,7 @@ func drawShockwaveRing(dst []byte, w, h int, cx, cy, radius, thick, r, g, b, alp
 	y1 := minInt(h-1, int(cy+outer+1))
 	o2 := outer * outer
 	i2 := inner * inner
-	invT := 1.0 / (thick * 1.8)
+	invT := 1.0 / (thick * 1.9)
 	for y := y0; y <= y1; y++ {
 		dy := float32(y) - cy
 		dy2 := dy * dy
@@ -615,6 +688,20 @@ func absF32(v float32) float32 {
 		return -v
 	}
 	return v
+}
+
+func minF32(a, b float32) float32 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxF32(a, b float32) float32 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func clampByte(v float32) byte {
